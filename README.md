@@ -37,20 +37,62 @@ Compose file, your UID and GID, and an environment file. It records the local
 image ID in `node/.image-id`. If the tag later points to a different image, the
 checks stop startup.
 
-Run `./arber init` as the validator user. When needed, it prompts for sudo to
-install `/etc/tmpfiles.d/arber-ipc.conf` and create the socket directories under
-`/run/arber-ipc`. Systemd recreates them at boot. No service starts or restarts.
+Each step reports **OK**, **WARNING** or **ERROR**. A warning includes a next
+step and lets setup continue. An error stops setup. Run as the validator user
+and review the two prompts. Pressing Enter declines a change.
 
-**Already installed or missed the sudo prompt?** Run `./arber init` again with
-no arguments. With an existing installation it only checks and repairs the socket
-setup. It preserves your image, settings, keys and data. A conflicting rule or
-unexpected directory owner or permissions will stop setup for review.
+1. If needed, approve using sudo to install `/etc/tmpfiles.d/arber-ipc.conf`
+   and create the socket directories under `/run/arber-ipc`. Systemd recreates
+   them at boot. Conflicting rules, owners or permissions stop setup for review.
+2. With the validator running, review the recommended Arber CPU masks. Approve
+   to test them in Docker and save them in `node/.env`. The installer never
+   changes the validator's CPU affinity or starts or restarts any service.
 
-For staging or administrator-managed hosts, use `./arber init --skip-ipc`
-(put `--skip-ipc` before any other arguments). Without a terminal, automatic
-setup uses `sudo -n` so it cannot wait for a password.
+**Already installed?** Run `./arber init` again without a version. This reuses
+the image and `node/`, including keys and data. Only the CPU settings can
+change in `node/.env`, after approval. Supply the cleanup wallet and payer
+yourself as described in step 3.
+
+Without a terminal, setup reports recommendations and leaves host directories
+and CPU settings unchanged. Put these optional flags before a version,
+`--registry` or `--local`.
+
+| Option | Effect |
+| --- | --- |
+| `--skip-ipc` | Leave the host socket setup to the administrator. |
+| `--skip-cpu` | Skip CPU discovery and placement. Combine with `--skip-ipc` for staging. |
+| `--yes` | Approve the IPC setup and an initial CPU plan. Existing active CPU settings are preserved. Without a terminal, sudo must already be authorized. |
 
 ## CPU placement on the validator host
+
+### Automatic placement
+
+`./arber init` reads Linux topology and combines the CPUs allowed to all visible
+validator threads, including individually pinned workers. It excludes the
+entire physical core if the validator can run on any of its SMT siblings.
+It also excludes offline CPUs, cores outside the installer's allowed mask and
+CPUs marked isolated or `nohz_full` by Linux. For a custom validator binary,
+run `ARBER_VALIDATOR_PID=12345 ./arber init` with its PID.
+
+The recommendation is a starting point for measurement. It aims for up to
+four physical cores sharing one L3 cache for quotes, up to eight cores for
+general work and one core for account updates. The update thread runs on
+one logical CPU and Arber leaves its sibling idle. It sets one Rayon worker
+per quote CPU. Other host services may still share these cores.
+
+If fewer than three suitable cores remain, the validator is missing, or its
+affinity or SMT data is incomplete, setup leaves the masks alone. An unrestricted
+validator can cover every CPU even while idle. Review `./arber cpus` and rerun
+`./arber init` once the intended validator is running. Use manual placement if
+you need to share CPUs.
+
+After approval, the installer checks the Compose settings and tests the CPU
+masks inside the recorded image with no networking or host mounts. It rechecks
+validator affinity, saves a mode-0600 backup in `node/.env.before-cpu-*` and
+replaces `node/.env` atomically. If the check fails, the original stays in place.
+For an already running bot, restart Arber when ready to apply changes.
+
+### Review or set CPUs manually
 
 Run `./arber cpus` on the host. Before `init` it needs only Bash, Python 3 and
 Linux's `/sys` and `/proc` filesystems. After `init` it also checks the settings
@@ -76,6 +118,7 @@ expose that information.
 | `ARBER_ALLOWED_CPUS` | Docker's outer limit. Include every application, quote, update and dedicated liquidation CPU. |
 | `ARBER_APP_CPUS` | Initial `taskset -c` mask for ordinary threads. Defaults to the container's allowed CPUs. |
 | `ARBER_QUOTE_CPUS` | Mask shared by the quote workers. Defaults to the initial mask. |
+| `ARBER_RAYON_THREADS` | Number of quote workers. The suggested value matches the number of logical quote CPUs. |
 | `ARBER_PIN_UPDATE_THREAD` | One logical CPU for account updates. Defaults to the initial mask. |
 
 **Example for a 16-core host with 32 logical CPUs.** Assume each core's two
@@ -88,6 +131,7 @@ pairs with `./arber cpus` before choosing IDs.
 ARBER_ALLOWED_CPUS=8-15,24-30
 ARBER_APP_CPUS=8-11,24-27
 ARBER_QUOTE_CPUS=12-14,28-30
+ARBER_RAYON_THREADS=6
 ARBER_PIN_UPDATE_THREAD=15
 ```
 

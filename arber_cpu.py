@@ -46,7 +46,7 @@ def read(path):
         return ""
 
 
-def topology(root):
+def topology(root, *, strict=False):
     online = cpu_list(read(root / "online"), "Linux online CPUs", HOST_LIMIT)
     siblings, cache, rows = {}, {}, []
     missing_smt = False
@@ -56,6 +56,10 @@ def topology(root):
         raw = read(topo / "thread_siblings_list") or read(topo / "core_cpus_list")
         missing_smt |= not raw
         threads = cpu_list(raw, "SMT siblings", HOST_LIMIT) & online if raw else {cpu}
+        if strict and (not raw or cpu not in threads or
+                       (cpu != min(threads) and siblings.get(cpu) != threads) or
+                       any(i in siblings and siblings[i] != threads for i in threads)):
+            raise ValueError("Incomplete or inconsistent SMT topology. Check /sys/devices/system/cpu and rerun ./arber cpus.")
         if cpu not in threads:
             threads = {cpu}
         if cpu != min(threads):
@@ -90,23 +94,30 @@ def validator_processes(proc, pid):
                     continue
             except OSError:
                 continue
-        if process.is_dir():
+        if process.is_dir() and not re.search(r"^State:\s+[ZX]", read(process / "status"), re.M):
             yield process
+
+
+def thread_affinity(process):
+    """Return all permitted CPUs and whether every visible thread was readable."""
+    cpus = set()
+    complete = True
+    # Enumerate thread IDs first so a missing status file counts as an incomplete read.
+    for thread in (process / "task").glob("[0-9]*"):
+        match = re.search(r"^Cpus_allowed_list:[ \t]*(\S+)", read(thread / "status"), re.M)
+        if match:
+            cpus.update(cpu_list(match[1], "validator CPU mask", HOST_LIMIT))
+        else:
+            complete = False
+    return cpus, complete and bool(cpus)
 
 
 def validator_cpus(proc, pid):
     """Inspect allowed masks across threads, including workers that repinned themselves."""
     found = set()
     for process in validator_processes(proc, pid):
-        cpus = set()
-        incomplete = False
-        for status in (process / "task").glob("*/status"):
-            match = re.search(r"^Cpus_allowed_list:\s*(\S+)", read(status), re.M)
-            if match:
-                cpus.update(cpu_list(match[1], "validator CPU mask", HOST_LIMIT))
-            else:
-                incomplete = True
-        if incomplete:
+        cpus, complete = thread_affinity(process)
+        if not complete:
             warn(f"Some validator threads for PID {process.name} were unreadable or exited.")
         if cpus:
             print(f"Validator PID {process.name} can run on {ranges(cpus)}", file=sys.stderr)

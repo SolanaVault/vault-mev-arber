@@ -3,16 +3,44 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
-fail() { echo "$*" >&2; exit 1; }
+command_name=${1:-}
+step_number=0
+step() {
+    step_number=$((step_number + 1))
+    printf '  %02d  %-44s ' "$step_number" "$* ..."
+}
+ok() { printf 'OK  %s\n' "$*"; }
+warning() {
+    printf 'WARNING  %s\n' "$1"
+    if [[ -n ${2:-} ]]; then printf '      %s\n' "$2"; fi
+}
+fail() {
+    if [[ $command_name == init ]]; then printf 'ERROR  ' >&2; fi
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+confirm() {
+    local answer
+    if [[ $assume_yes == true ]]; then return 0; fi
+    [[ -t 0 ]] || return 1
+    printf '      %s [y/N] ' "$1"
+    read -r answer || return 1
+    [[ $answer =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
+}
+if [[ $command_name == init ]]; then
+    printf '\nVault MEV Arber setup\n\n'
+    step "Checking operator account"
+fi
 uid=$(id -u)
 gid=$(id -g)
-[[ $uid != 0 ]] || fail "Run as the non-root validator user."
+[[ $uid != 0 ]] || fail "Run ./arber as the validator user without sudo."
+if [[ $command_name == init ]]; then ok "UID $uid, GID $gid"; fi
 # Use the operator files in this checkout, regardless of ambient Compose overrides.
 unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
 compose=(docker compose --env-file node/.env -p vault-mev-arber -f node/compose.yaml)
 
 fetch() {
-    curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$@"
+    curl -q -fsL --proto '=https' --proto-redir '=https' --retry 2 "$@"
 }
 
 release_image() {
@@ -22,38 +50,56 @@ release_image() {
         registry=true
         shift
     fi
-    [[ $# -le 1 ]] || fail "Expected an optional vX.Y.Z."
+    step "Checking GitHub release"
+    [[ $# -le 1 ]] || fail "Use ./arber init or ./arber init vX.Y.Z."
+    command -v curl >/dev/null || fail "Install curl and rerun ./arber init."
     if [[ $# == 1 ]]; then
         tag=$1
     else
         # Resolve once so a new release cannot mix assets from two versions.
-        latest=$(fetch --max-time 60 -o /dev/null -w '%{url_effective}' "$releases/latest")
+        latest=$(fetch --max-time 60 -o /dev/null -w '%{url_effective}' "$releases/latest") ||
+            fail "Cannot resolve the latest release. Check access to $releases/latest or use --local."
         tag=${latest##*/}
-        [[ $latest == "$releases/tag/$tag" ]] || fail "Unexpected latest release URL."
+        [[ $latest == "$releases/tag/$tag" ]] || fail "Unexpected redirect. Verify $releases before retrying."
     fi
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected vX.Y.Z."
+    ok "$tag"
     url="$releases/download/$tag"
     if [[ $registry == true ]]; then
-        image=$(fetch --max-time 60 "$url/image.txt")
+        step "Checking registry digest"
+        image=$(fetch --max-time 60 "$url/image.txt") ||
+            fail "No image.txt for $tag. Retry ./arber init $tag without --registry."
         [[ $image =~ ^ghcr\.io/solanavault/vault-mev-arber@sha256:[0-9a-f]{64}$ ]] ||
-            fail "Unexpected release reference. No image pulled."
-        docker pull --platform linux/amd64 "$image"
+            fail "Invalid digest. Verify the release before retrying."
+        ok "Pinned image"
+        step "Pulling Linux AMD64 image"
+        docker pull --platform linux/amd64 "$image" >/dev/null 2>&1 ||
+            fail "Check registry access or retry ./arber init $tag without --registry."
+        ok "$tag"
         return
     fi
 
-    command -v sha256sum >/dev/null || fail "Install sha256sum to check the Docker archive."
-    echo "Downloading Vault MEV Arber $tag from GitHub Releases."
-    expected=$(fetch --max-time 60 "$url/arber.tar.sha256")
-    [[ $expected =~ ^[0-9a-f]{64}\ \ arber\.tar$ ]] || fail "Invalid release checksum file."
-    fetch --max-time 1800 -o "$scratch/arber.tar" "$url/arber.tar"
-    actual=$(cd "$scratch" && sha256sum arber.tar)
-    [[ $actual == "$expected" ]] || fail "Archive checksum mismatch. No image loaded."
+    step "Downloading Docker archive"
+    command -v sha256sum >/dev/null || fail "Install coreutils for sha256sum and rerun ./arber init."
+    expected=$(fetch --max-time 60 "$url/arber.tar.sha256") ||
+        fail "Cannot fetch the checksum. Verify $releases/tag/$tag and check GitHub access."
+    [[ $expected =~ ^[0-9a-f]{64}\ \ arber\.tar$ ]] || fail "Invalid checksum file. Verify the release before retrying."
+    fetch --max-time 1800 -o "$scratch/arber.tar" "$url/arber.tar" ||
+        fail "Check network access and free disk space, then retry ./arber init $tag."
+    ok "arber.tar"
+    step "Verifying archive checksum"
+    actual=$(cd "$scratch" && sha256sum arber.tar) || fail "Check the download directory and retry."
+    [[ $actual == "$expected" ]] || fail "SHA-256 mismatch. No image loaded. Verify the release before retrying."
+    ok "SHA-256 matches"
+    step "Loading Docker image"
     image="arber:${tag#v}"
-    loaded=$(docker image load -i "$scratch/arber.tar")
+    loaded=$(docker image load -i "$scratch/arber.tar" 2>/dev/null) ||
+        fail "Check Docker access and available storage with docker system df, then retry."
     [[ $loaded == "Loaded image: $image" || $loaded == "Loaded image: docker.io/library/$image" ]] ||
-        fail "Docker did not load the expected $image."
-    [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image") == "${tag#v}" ]] ||
-        fail "Image version does not match $tag."
+        fail "Expected $image. Inspect docker image ls and verify the release archive."
+    [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image" 2>/dev/null) == "${tag#v}" ]] ||
+        fail "Image version mismatch. Verify the archive for $tag before retrying."
+    ok "$image"
 }
 
 ipc_rules() {
@@ -82,8 +128,9 @@ ipc_dirs_ready() {
 setup_ipc() {
     local rule=/etc/tmpfiles.d/arber-ipc.conf ready=false
     local elevate=(sudo)
+    step "Checking validator socket directories"
     if [[ $(uname -s) != Linux ]] || ! command -v systemd-tmpfiles >/dev/null; then
-        echo "IPC setup skipped. Use systemd-tmpfiles on the Linux validator host or create the directories as described in README.md." >&2
+        warning "systemd-tmpfiles unavailable" "Rerun ./arber init on the Linux host or follow the manual setup in README.md."
         return
     fi
     # Never install arbitrary tmpfiles directives from an image or an editable file.
@@ -99,13 +146,18 @@ setup_ipc() {
             fail "Refusing to overwrite $rule. Ask the administrator to compare it with node/arber-ipc.conf."
         fi
         if [[ $ready == true ]]; then
-            echo "IPC directories and boot rule are already in place."
+            ok "Ready at boot"
             return
         fi
     fi
+    warning "Setup required" "Use sudo to configure $rule and create /run/arber-ipc for UID $uid."
+    if ! confirm "Set up the IPC directories now?"; then
+        printf '      IPC unchanged. Rerun ./arber init in a terminal or use the manual setup in README.md.\n'
+        return
+    fi
+    step "Configuring validator socket directories"
     command -v sudo >/dev/null || fail "Ask the administrator to install node/arber-ipc.conf as described in README.md."
     if [[ ! -t 0 ]]; then elevate+=(-n); fi
-    echo "Using sudo to set up $rule and the /run/arber-ipc directories for UID $uid and GID $gid."
     if [[ ! -e $rule ]]; then
         ipc_rules | "${elevate[@]}" install -D -T -o root -g root -m 0644 /dev/stdin "$rule" ||
             fail "IPC rule installation failed. Retry ./arber init or follow the manual steps in README.md."
@@ -113,26 +165,25 @@ setup_ipc() {
     "${elevate[@]}" systemd-tmpfiles --create "$rule" ||
         fail "IPC directory creation failed. Retry ./arber init or follow the manual steps in README.md."
     ipc_dirs_ready || fail "IPC directories are unavailable. Check $rule and the validator UID."
-    echo "IPC directories are ready and will be recreated at boot."
+    ok "Ready now and at boot"
 }
 
-install_kit() {
-    local skip_ipc=false
-    if [[ ${1:-} == --skip-ipc ]]; then
-        skip_ipc=true
-        shift
-    fi
-    if [[ -e node || -L node ]]; then
-        [[ $# == 0 && $skip_ipc == false && ! -L node && -f node/.env && -f node/compose.yaml && -f node/arber-ipc.conf ]] ||
-            fail "node/ already exists. Keep it intact and follow the upgrade guide."
-        echo "Keeping existing node/ files. Checking IPC setup only."
-        setup_ipc
-        return
-    fi
-    docker compose version >/dev/null
-    scratch=$(mktemp -d ./.arber-init.XXXXXXXX)
+cleanup_install() {
+    if [[ -n $container ]]; then docker rm "$container" >/dev/null 2>&1 || true; fi
+    rm -rf -- "$scratch"
+}
+
+install_image() {
+    local identity version
+    step "Checking Docker Engine and Compose"
+    command -v docker >/dev/null || fail "Install Docker Engine and Compose v2 on the validator host, then retry."
+    docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ||
+        fail "Run docker info as the validator user. Check the daemon and local Docker socket permissions."
+    docker compose version >/dev/null 2>&1 || fail "Install the Docker Compose v2 plugin and retry."
+    ok "Available"
+    scratch=$(mktemp -d ./.arber-init.XXXXXXXX) || fail "Check write access and disk space in this checkout."
     container=
-    trap 'if [[ -n $container ]]; then docker rm "$container" >/dev/null || true; fi; rm -rf -- "$scratch"' EXIT
+    trap cleanup_install EXIT
     if [[ ${1:-} == --local ]]; then
         [[ $# == 2 && $2 =~ ^arber:(sha-[0-9a-f]{12}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
             fail "Expected --local arber:<version> from a verified archive."
@@ -140,29 +191,36 @@ install_kit() {
     else
         release_image "$@"
     fi
-    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/amd64 ]] ||
-        fail "Expected a Linux AMD64 image."
-    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$image" --version)
+    step "Checking image platform and version"
+    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null) == linux/amd64 ]] ||
+        fail "Load the verified Linux AMD64 archive and check the image tag with docker image ls."
+    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$image" --version 2>/dev/null) ||
+        fail "The image could not start. Check Linux AMD64 support and docker info."
     read -r _ version _ <<< "$identity"
     if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        echo "Vault MEV Arber v$version (linux/amd64)"
+        ok "v$version (linux/amd64)"
     else
-        echo "Vault MEV Arber (linux/amd64)"
+        ok "linux/amd64"
     fi
+    step "Preparing operator files"
     stage=$scratch/node
-    mkdir "$stage"
-    container=$(docker create --platform linux/amd64 --pull never "$image")
-    docker cp "$container:/opt/arber/operator/." "$stage/"
-    docker image inspect --format '{{.Id}}' "$image" > "$stage/.image-id"
-    mkdir "$stage/keys" "$stage/data"
+    mkdir "$stage" || fail "Check write access and disk space in this checkout."
+    container=$(docker create --platform linux/amd64 --pull never "$image" 2>/dev/null) ||
+        fail "Check Docker access and the local image with docker image ls."
+    docker cp "$container:/opt/arber/operator/." "$stage/" >/dev/null 2>&1 ||
+        fail "Cannot extract operator files. Verify the archive and check disk space."
+    docker image inspect --format '{{.Id}}' "$image" > "$stage/.image-id" 2>/dev/null ||
+        fail "Cannot identify the image. Verify docker image ls and retry."
+    mkdir "$stage/keys" "$stage/data" || fail "Check write access and verify the release archive."
     sed -e "s|^ARBER_IMAGE=.*|ARBER_IMAGE=$image|" -e "s/^ARBER_UID=.*/ARBER_UID=$uid/" \
-        -e "s/^ARBER_GID=.*/ARBER_GID=$gid/" "$stage/.env.example" > "$stage/.env"
+        -e "s/^ARBER_GID=.*/ARBER_GID=$gid/" "$stage/.env.example" > "$stage/.env" ||
+        fail "Cannot prepare node/.env. Verify the archive and check free disk space."
     # Older images, including 0.3.9, require a file mount. New images contain their settings.
     if [[ -f $stage/client-config.example.json ]]; then
         cp "$stage/client-config.example.json" "$stage/client-config.json"
         chmod 600 "$stage/client-config.json"
     elif ! grep -q '^ARBER_ATA_CLEANER_DESTINATION_WALLET=' "$stage/.env"; then
-        fail "Image lacks the required operator settings."
+        fail "The image lacks required settings. Use a supported release from GitHub."
     fi
     chmod 700 "$stage" "$stage/keys" "$stage/data"
     chmod 600 "$stage/.env"
@@ -177,16 +235,74 @@ install_kit() {
   }
 }
 EOF
-    docker compose --env-file "$stage/.env" -p vault-mev-arber -f "$stage/compose.yaml" config --quiet
-    mv "$stage" node
-    echo "Created node/ for UID $uid and GID $gid. No service started."
-    if [[ $skip_ipc == false ]]; then setup_ipc; fi
-    if [[ -f node/client-config.example.json ]]; then
-        echo "Set ata_cleaner_destination_wallet in node/client-config.json, then run ./arber check."
-    else
-        echo "Set ARBER_ATA_CLEANER_DESTINATION_WALLET in node/.env, optionally set ARBER_MAX_POOLS, then run ./arber check."
-        echo "Warning: ./arber start enables live trading."
+    docker compose --env-file "$stage/.env" -p vault-mev-arber -f "$stage/compose.yaml" config --quiet 2>/dev/null ||
+        fail "Compose rejected the deployment files. Check docker compose version and use a verified archive."
+    mv "$stage" node || fail "Check directory permissions and rerun ./arber init."
+    trap - EXIT
+    cleanup_install || fail "Remove the temporary download directory $scratch and rerun ./arber init."
+    ok "Created node/"
+}
+
+setup_cpus() {
+    local result
+    step "Checking CPU topology"
+    if [[ $(uname -s) != Linux ]]; then
+        warning "Linux required" "Run ./arber init on the Linux validator host to configure CPU placement."
+        return
     fi
+    if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
+        warning "Install Python 3.8 or newer and rerun ./arber init to choose CPU settings."
+        return
+    fi
+    [[ -r arber_setup.py && -r arber_cpu.py ]] ||
+        fail "Restore arber_setup.py and arber_cpu.py from this checkout and rerun ./arber init."
+    if python3 -B arber_setup.py "${1:-}"; then
+        return
+    else
+        result=$?
+    fi
+    if [[ $result != 2 ]]; then exit "$result"; fi
+}
+
+install_kit() {
+    local skip_ipc=false skip_cpu=false assume_yes=false cpu_flag=
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --skip-ipc) skip_ipc=true ;;
+            --skip-cpu) skip_cpu=true ;;
+            --yes) assume_yes=true; cpu_flag=--yes ;;
+            *) break ;;
+        esac
+        shift
+    done
+    step "Checking for an existing installation"
+    if [[ -e node || -L node ]]; then
+        [[ $# == 0 && ! -L node && ! -L node/.env && -f node/.env && -f node/compose.yaml && -f node/arber-ipc.conf ]] ||
+            fail "node/ exists. Keep it intact and follow the upgrade guide in README.md."
+        ok "Keeping node/ and installed image"
+    else
+        ok "Fresh install"
+        install_image "$@"
+    fi
+    if [[ $skip_ipc == false ]]; then setup_ipc; fi
+    if [[ $skip_cpu == false ]]; then setup_cpus "$cpu_flag"; fi
+    step "Checking cleanup wallet setting"
+    if [[ -f node/client-config.example.json ]]; then
+        warning "File-based release" "Review ata_cleaner_destination_wallet in node/client-config.json and run ./arber check."
+    elif grep -Eq '^ARBER_ATA_CLEANER_DESTINATION_WALLET=[1-9A-HJ-NP-Za-km-z]{32,44}$' node/.env; then
+        ok "Set. Validate with ./arber check"
+    else
+        warning "Address missing or invalid" "Set ARBER_ATA_CLEANER_DESTINATION_WALLET in node/.env to your public destination address."
+    fi
+    step "Checking payer file access"
+    if [[ -f node/keys/payer.json && -s node/keys/payer.json && -r node/keys/payer.json ]]; then
+        ok "Readable"
+    else
+        warning "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
+    fi
+    printf '\nSetup finished. No services started.\n'
+    printf 'Next, review node/.env, run ./arber check, then ./arber doctor.\n'
+    printf 'Only run ./arber start when ready for live trading.\n'
 }
 
 check_config() {
@@ -267,5 +383,5 @@ case "${1:-}" in
     stop) "${compose[@]}" stop ;;
     status) "${compose[@]}" ps -a ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
-    *) echo "Usage: ./arber init [--skip-ipc] [--registry] [vX.Y.Z] | init [--skip-ipc] --local arber:X.Y.Z | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
+    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
 esac

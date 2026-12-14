@@ -57,7 +57,7 @@ jobs:
           cd operator
           python3 -B -m unittest discover -s tests
           ./arber cpus
-          ./arber init --skip-ipc --local "arber:${TAG#v}"
+          ./arber init --skip-ipc --skip-cpu --local "arber:${TAG#v}"
           test ! -e node/client-config.json
           test ! -e node/client-config.example.json
           sed -i 's/^ARBER_ATA_CLEANER_DESTINATION_WALLET=.*/ARBER_ATA_CLEANER_DESTINATION_WALLET=So11111111111111111111111111111111111111112/' node/.env
