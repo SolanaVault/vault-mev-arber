@@ -11,26 +11,63 @@ gid=$(id -g)
 unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
 compose=(docker compose --env-file node/.env -p vault-mev-arber -f node/compose.yaml)
 
+fetch() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 2 "$@"
+}
+
+release_image() {
+    local releases=https://github.com/SolanaVault/vault-mev-arber/releases
+    local registry=false tag latest url expected actual loaded
+    if [[ ${1:-} == --registry ]]; then
+        registry=true
+        shift
+    fi
+    [[ $# -le 1 ]] || fail "Expected an optional vX.Y.Z."
+    if [[ $# == 1 ]]; then
+        tag=$1
+    else
+        # Resolve once so a new release cannot mix assets from two versions.
+        latest=$(fetch --max-time 60 -o /dev/null -w '%{url_effective}' "$releases/latest")
+        tag=${latest##*/}
+        [[ $latest == "$releases/tag/$tag" ]] || fail "Unexpected latest release URL."
+    fi
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected vX.Y.Z."
+    url="$releases/download/$tag"
+    if [[ $registry == true ]]; then
+        image=$(fetch --max-time 60 "$url/image.txt")
+        [[ $image =~ ^ghcr\.io/solanavault/vault-mev-arber@sha256:[0-9a-f]{64}$ ]] ||
+            fail "Unexpected release reference. No image pulled."
+        docker pull --platform linux/amd64 "$image"
+        return
+    fi
+
+    command -v sha256sum >/dev/null || fail "Install sha256sum to check the Docker archive."
+    echo "Downloading Vault MEV Arber $tag from GitHub Releases."
+    expected=$(fetch --max-time 60 "$url/arber.tar.sha256")
+    [[ $expected =~ ^[0-9a-f]{64}\ \ arber\.tar$ ]] || fail "Invalid release checksum file."
+    fetch --max-time 1800 -o "$scratch/arber.tar" "$url/arber.tar"
+    actual=$(cd "$scratch" && sha256sum arber.tar)
+    [[ $actual == "$expected" ]] || fail "Archive checksum mismatch. No image loaded."
+    image="arber:${tag#v}"
+    loaded=$(docker image load -i "$scratch/arber.tar")
+    [[ $loaded == "Loaded image: $image" || $loaded == "Loaded image: docker.io/library/$image" ]] ||
+        fail "Docker did not load the expected $image."
+    [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image") == "${tag#v}" ]] ||
+        fail "Image version does not match $tag."
+}
+
 install_kit() {
     [[ ! -e node && ! -L node ]] || fail "node/ already exists. Keep it intact and follow the upgrade guide."
     docker compose version >/dev/null
+    scratch=$(mktemp -d ./.arber-init.XXXXXXXX)
+    container=
+    trap 'if [[ -n $container ]]; then docker rm "$container" >/dev/null || true; fi; rm -rf -- "$scratch"' EXIT
     if [[ ${1:-} == --local ]]; then
         [[ $# == 2 && $2 =~ ^arber:(sha-[0-9a-f]{12}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
             fail "Expected --local arber:<version> from a verified archive."
         image=$2
     else
-        [[ $# -le 1 ]] || fail "Expected an optional vX.Y.Z."
-        path=latest/download
-        if [[ $# == 1 ]]; then
-            [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected vX.Y.Z."
-            path="download/$1"
-        fi
-        image=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
-            "https://github.com/SolanaVault/vault-mev-arber/releases/$path/image.txt") ||
-            fail "Cannot retrieve the release. Check the version and published releases."
-        [[ $image =~ ^ghcr\.io/solanavault/vault-mev-arber@sha256:[0-9a-f]{64}$ ]] ||
-            fail "Unexpected release reference. No image pulled."
-        docker pull --platform linux/amd64 "$image"
+        release_image "$@"
     fi
     [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/amd64 ]] ||
         fail "Expected a Linux AMD64 image."
@@ -41,11 +78,11 @@ install_kit() {
     else
         echo "Vault MEV Arber (linux/amd64)"
     fi
-    stage=$(mktemp -d ./.arber-init.XXXXXXXX)
-    container=
-    trap 'if [[ -n $container ]]; then docker rm "$container" >/dev/null; fi; rm -rf -- "$stage"' EXIT
+    stage=$scratch/node
+    mkdir "$stage"
     container=$(docker create --platform linux/amd64 --pull never "$image")
     docker cp "$container:/opt/arber/operator/." "$stage/"
+    docker image inspect --format '{{.Id}}' "$image" > "$stage/.image-id"
     mkdir "$stage/keys" "$stage/data"
     sed -e "s|^ARBER_IMAGE=.*|ARBER_IMAGE=$image|" -e "s/^ARBER_UID=.*/ARBER_UID=$uid/" \
         -e "s/^ARBER_GID=.*/ARBER_GID=$gid/" "$stage/.env.example" > "$stage/.env"
@@ -77,6 +114,10 @@ check_config() {
     [[ -f node/.env && -f node/client-config.json ]] || fail "Run ./arber init first."
     "${compose[@]}" config --quiet
     image=$(sed -n 's/^ARBER_IMAGE=//p' node/.env)
+    if [[ -f node/.image-id ]]; then
+        [[ $(docker image inspect --format '{{.Id}}' "$image") == "$(<node/.image-id)" ]] ||
+            fail "The installed image changed. Reinstall the intended release in a fresh checkout."
+    fi
     docker run --rm --platform linux/amd64 --network none --pull never --read-only --cap-drop ALL \
         --user "$uid:$gid" --mount "type=bind,src=$PWD/node/client-config.json,dst=/app/client-config.json,readonly" \
         "$image" --check-config
@@ -136,5 +177,5 @@ case "${1:-}" in
     stop) "${compose[@]}" stop ;;
     status) "${compose[@]}" ps -a ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
-    *) echo "Usage: ./arber init [vX.Y.Z] | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
+    *) echo "Usage: ./arber init [--registry] [vX.Y.Z] | init --local arber:X.Y.Z | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
 esac

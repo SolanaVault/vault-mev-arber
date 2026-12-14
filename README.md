@@ -7,7 +7,7 @@ and prepares the matching configuration. No registry login is required.
 ## Before you start
 
 - Use a Linux AMD64 host with Docker Engine, Docker Compose v2 or newer, Bash, curl,
-  Git and Python 3.8+ (standard library only). The commands below use systemd.
+  sha256sum, Git and Python 3.8+ (standard library only). The commands below use systemd.
   Run `./arber` as the **non-root validator user** with access to the local Docker
   engine. Check that the numeric UID maps to the validator user on the host.
 - The validator needs built-in Vault MEV with [stream protocol v10](https://github.com/SolanaVault/vault-mev-api/tree/cfe5973d6a150d985788adaf9c88ed60469352f1).
@@ -24,11 +24,15 @@ cd vault-mev-arber
 ./arber init
 ```
 
-`./arber init` pulls the image by the SHA-256 digest in the latest release's
-`image.txt`. It displays the version and creates `node/` with mode 0700, the
+`./arber init` selects the latest GitHub release, downloads `arber.tar` and
+verifies its SHA-256 checksum before loading it into Docker as `arber:X.Y.Z`.
+To select a specific version, use `./arber init vX.Y.Z`.
+
+The installer displays the version and creates `node/` with mode 0700, the
 Compose file, your UID and GID, and configuration templates. It starts no service
-and refuses to overwrite an existing `node/` directory. To select a specific
-release, use `./arber init vX.Y.Z`.
+and refuses to overwrite an existing `node/` directory. It records the local image
+ID in `node/.image-id`. If the tag later points to a different image, the checks
+stop startup.
 
 ## CPU placement on the validator host
 
@@ -165,7 +169,14 @@ every validator restart using `./arber stop` and `./arber start`.
 
 ## Verify, upgrade or roll back
 
-For optional signature verification run the following against the installed digest.
+For offline installation, download `arber.tar` and `arber.tar.sha256` from the same
+[release](https://github.com/SolanaVault/vault-mev-arber/releases). Check
+`sha256sum -c arber.tar.sha256`, run `docker image load -i arber.tar`, then use
+`./arber init --local arber:X.Y.Z` with the exact loaded tag.
+
+If you have registry access, `./arber init --registry vX.Y.Z` pulls the digest
+in the release's `image.txt`. For a registry installation, you can verify the
+signature on that digest with Cosign.
 
 ```sh
 cosign verify \
@@ -173,10 +184,6 @@ cosign verify \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   "$(sed -n 's/^ARBER_IMAGE=//p' node/.env)"
 ```
-
-For offline installation, download `arber.tar` and `arber.tar.sha256` from the same
-release. Check `sha256sum -c arber.tar.sha256`, run `docker image load -i arber.tar`,
-then use `./arber init --local arber:X.Y.Z` with the exact loaded tag.
 
 To upgrade, prepare a separate checkout with the desired version. Stop the old
 instance and back up the entire `node/` directory securely. Review the new templates,
