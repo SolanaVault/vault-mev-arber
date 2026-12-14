@@ -246,8 +246,9 @@ preflight() {
         test -s "$control" && test -r "$control" || fail "Check the validator control path and UID."
         socket=$(cat "$control")
         case "$socket" in
+            */../*|*/..) fail "Invalid control socket path. Check ipc_control_path and the validator build." ;;
             /run/arber-ipc/validator/*) ;;
-            *) fail "Set validator TMPDIR=/run/arber-ipc/validator before starting the validator." ;;
+            *) fail "Set ipc_control_path to /run/arber-ipc/validator/control and use a validator that creates its socket beside the control file." ;;
         esac
         test -S "$socket" && test -w "$socket" || fail "Control socket missing or unavailable. Check for another bot."
         test -S "$ARBER_EXTERNAL_REPLAY_GET_ACCOUNT_SOCKET_PATH" &&

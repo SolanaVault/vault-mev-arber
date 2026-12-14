@@ -14,8 +14,6 @@ from arber_cpu import read, validator_processes, warn
 IPC = Path("/run/arber-ipc/validator")
 RPC_FLAGS = "--rpc-port 8899 --full-rpc-api --private-rpc --rpc-bind-address 127.0.0.1"
 CONFIG_FLAG = "--vault-mev-config /absolute/path/to/vault-mev.json"
-TMPDIR_FIX = (f"Set Environment=TMPDIR={IPC} under [Service] in the validator systemd override, "
-              f"or export TMPDIR={IPC} in its launcher.")
 
 
 def read_file(path, limit=1024 * 1024):
@@ -74,13 +72,6 @@ def launch_issues(process, uid, local_rpc):
     elif int(match[1]) != uid:
         yield (f"Validator UID {match[1]} differs from your UID {uid}. Run Arber as the validator "
                "user and check ARBER_UID in node/.env. Keep socket directories private.")
-    try:
-        env = read_file(process / "environ").split(b"\0")
-        tmpdir = next((entry[7:] for entry in env if entry.startswith(b"TMPDIR=")), b"")
-        if tmpdir.rstrip(b"/") != os.fsencode(IPC):
-            yield f"The validator started with TMPDIR unset or pointing elsewhere. {TMPDIR_FIX}"
-    except OSError:
-        yield f"Cannot inspect the validator environment. Verify TMPDIR={IPC} in its service or launcher."
     try:
         args = os.fsdecode(read_file(process / "cmdline")).rstrip("\0").split("\0")
     except OSError:
@@ -155,7 +146,9 @@ def ipc_errors(table=Path("/proc/net/unix")):
             raise OSError
         control = Path(name)
         if ".." in control.parts or not name.startswith(str(IPC) + "/"):
-            yield f"The control socket is outside the Docker mount. {TMPDIR_FIX}"
+            yield (f"The control socket is outside the Docker mount. Set ipc_control_path to {IPC}/control. "
+                   "If already set, upgrade to a validator that creates the socket beside the control file "
+                   "and restart it during planned maintenance.")
         elif not control.is_socket() or not os.access(control, os.W_OK):
             yield "Control socket unavailable. Stop any previous bot, check the validator UID and wait for a new control file."
         elif listeners is not None and control not in listeners:

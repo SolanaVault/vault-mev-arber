@@ -129,13 +129,22 @@ Repeat this at every boot before the validator starts.
 Merge the settings from `node/vault-mev.example.json` into your validator's Vault MEV
 configuration. Preserve any other validator settings. For a new installation you can
 use the example as a starting point. The validator takes an absolute path via
-`--vault-mev-config /absolute/path/to/vault-mev.json`. Set this environment variable
-on the **validator process** before it starts. For a systemd service, the override is
+`--vault-mev-config /absolute/path/to/vault-mev.json`. Use these IPC settings.
 
-```ini
-[Service]
-Environment=TMPDIR=/run/arber-ipc/validator
+```json
+{
+  "ipc_control_path": "/run/arber-ipc/validator/control",
+  "get_account_socket": {
+    "enabled": true,
+    "socket_path": "/run/arber-ipc/validator/accounts.sock"
+  }
+}
 ```
+
+The updated Linux validator creates its control socket in a private directory
+beside the control file. No validator `TMPDIR` override is needed. If you have an
+older build, upgrade the validator before removing an existing Arber-specific
+override. Keep the container's temporary directory unchanged for reply sockets.
 
 Apply changes during a planned validator restart. Wait for the validator to catch up.
 Use your normal validator maintenance procedure. The helper never restarts it.
@@ -200,9 +209,9 @@ with `ARBER_VALIDATOR_PID=12345 ./arber doctor`, replacing `12345` with its PID.
 
 | What doctor checks | What to do if it reports a problem |
 | --- | --- |
-| Effective UID, startup `TMPDIR` and launch flags in Linux `/proc` | Check the validator service or launcher. Match its user to Arber and use the `TMPDIR` override above. |
+| Effective UID and launch flags in Linux `/proc` | Check the validator service or launcher. Match its user to Arber and verify the absolute config path. |
 | File passed to `--vault-mev-config` | Merge the fields from `node/vault-mev.example.json` into that file. Keep other validator settings. |
-| Control and account sockets | Run `./arber init` for missing directories. Check for an existing bot and review validator startup logs for missing listeners. |
+| Control and account sockets | Run `./arber init` for missing directories. If the socket is outside the mount despite the correct `ipc_control_path`, upgrade the validator. Check for another bot and review startup logs for missing listeners. |
 | RPC `getHealth` and a WebSocket handshake | Check the RPC flags above. If the validator is catching up, wait and rerun `./arber doctor`. |
 
 **Warnings** flag launch settings to review or checks that could not be completed.

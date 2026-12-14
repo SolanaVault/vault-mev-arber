@@ -28,7 +28,6 @@ class ValidatorTests(unittest.TestCase):
         }))
         self.put("comm", "agave-validator\n")
         self.put("status", "Uid:\t999\t123\t123\t123\n")
-        self.put("environ", "TOKEN=sensitive\0TMPDIR=/run/arber-ipc/validator\0")
         self.put("cmdline", f"agave-validator\0--vault-mev-config\0{self.config}\0--rpc-port=8899\0"
                             "--full-rpc-api\0--identity\0sensitive\0")
 
@@ -48,16 +47,17 @@ class ValidatorTests(unittest.TestCase):
         self.assertIn("PID 456", report)
         self.assertNotIn("Warning", report)
         self.assertIn("vault mev.json", report)
+        self.put("environ", "TOKEN=sensitive\0TMPDIR=/tmp\0")
+        self.assertEqual(self.report(), report)
 
     def test_reports_all_mismatches_without_dumping_values(self):
         self.put("status", "Uid:\t123\t456\t456\t456\n")
         self.put("cgroup", "0::/system.slice/validator@1.service\n")
-        self.put("environ", "TMPDIR=/sensitive\0")
         self.put("cmdline", f"validator\0--vault-mev-config={self.config}\0--rpc-port\09999\0"
                             "--rpc-bind-address\0sensitive\0--identity\0sensitive\0")
         self.config.write_text('{"ipc_control_path":"sensitive","get_account_socket":{"enabled":false}}')
         report = self.report()
-        for hint in ("UID 456", "TMPDIR=/run/arber-ipc/validator", "--rpc-port 8899",
+        for hint in ("UID 456", "--rpc-port 8899",
                      "--full-rpc-api", "--rpc-bind-address", "ipc_control_path", "get_account_socket.enabled",
                      "get_account_socket.socket_path", "systemctl edit validator@1.service", "planned restart"):
             self.assertIn(hint, report)
@@ -72,11 +72,11 @@ class ValidatorTests(unittest.TestCase):
             self.assertIn("Warning", self.report())
         self.config.unlink()
         self.assertIn("Cannot read the --vault-mev-config file", self.report())
-        for name in ("cmdline", "environ", "status"):
+        for name in ("cmdline", "status"):
             (self.process / name).unlink()
         report = self.report()
         self.assertIn("Cannot read the validator arguments", report)
-        self.assertIn("Cannot inspect the validator environment", report)
+        self.assertNotIn("TMPDIR", report)
         self.assertIn("Cannot check the validator UID", report)
 
     def test_ambiguous_and_explicit_pid(self):
@@ -104,7 +104,9 @@ class ValidatorTests(unittest.TestCase):
             for name in ("/tmp/sensitive", f"{ipc}/../sensitive"):
                 control.write_text(name)
                 errors = " ".join(doctor.ipc_errors(table))
-                self.assertIn("TMPDIR", errors)
+                self.assertIn("ipc_control_path", errors)
+                self.assertIn("upgrade", errors)
+                self.assertNotIn("TMPDIR", errors)
                 self.assertNotIn("sensitive", errors)
             control.write_text(str(ipc / "socket"))
             self.assertIn("previous bot", " ".join(doctor.ipc_errors(table)))
