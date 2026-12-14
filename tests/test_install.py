@@ -16,6 +16,8 @@ class InstallTests(unittest.TestCase):
         shutil.copy(Path(__file__).resolve().parents[1] / "arber", self.root)
         self.checksum = hashlib.sha256(b"archive").hexdigest() + "  arber.tar"
         self.stub("id", "echo 1000")
+        self.stub("uname", "echo Darwin")
+        self.stub("sudo", "exit 97")
         self.stub("curl", r"""
             base=https://github.com/SolanaVault/vault-mev-arber/releases
             case "${!#}" in
@@ -43,6 +45,7 @@ class InstallTests(unittest.TestCase):
                 "create "*) echo container ;;
                 "cp "*)
                     echo ARBER_IMAGE=arber > "$3/.env.example"
+                    printf 'ARBER_UID=\nARBER_GID=\n' >> "$3/.env.example"
                     if [[ ${LEGACY:-} == yes ]]; then
                         echo '{}' > "$3/client-config.example.json"
                     else
@@ -62,7 +65,7 @@ class InstallTests(unittest.TestCase):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         env.update(CHECKSUM=self.checksum, REFERENCE="ghcr.io/solanavault/vault-mev-arber@sha256:" + "a" * 64)
         env.update(settings)
-        proc = subprocess.run(["./arber", *args], cwd=self.root, env=env,
+        proc = subprocess.run(["./arber", *args], cwd=self.root, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode == 0, ok, proc.stderr)
         self.assertFalse(list(self.root.glob(".arber-init.*")))
@@ -80,7 +83,101 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn("/app/client-config.json", calls)
         calls = self.cli("check", IMAGE_ID="changed", ok=False)
         self.assertEqual(calls.count("--check-config"), 1)
-        self.cli("init", ok=False)
+        self.assertNotIn("sudo ", calls)
+        self.cli("init", "v1.2.3", ok=False)
+
+    def linux_host(self):
+        # Redirect only the test copy's system paths into the temporary checkout.
+        script = self.root / "arber"
+        script.write_text(script.read_text().replace("/etc/tmpfiles.d/", "./etc/tmpfiles.d/")
+                          .replace("/run/arber-ipc", "./run/arber-ipc"))
+        self.rule = self.root / "etc/tmpfiles.d/arber-ipc.conf"
+        self.rule.parent.mkdir(parents=True)
+        self.stub("uname", "echo Linux")
+        self.stub("systemd-tmpfiles", "exit 98")
+        self.stub("stat", r"""
+            case "${!#}" in
+                */arber-ipc.conf) echo 0:0:644 ;;
+                */arber-ipc) echo 0:0:755 ;;
+                */bot|*/validator) echo "${OWNER:-1000:1000:700}" ;;
+                *) exit 99 ;;
+            esac
+        """)
+        self.stub("sudo", r"""
+            [[ $1 == -n && -z ${DENIED:-} ]] || exit 1
+            shift
+            rule=./etc/tmpfiles.d/arber-ipc.conf
+            case "$*" in
+                "install -D -T -o root -g root -m 0644 /dev/stdin $rule") cat > "$rule" ;;
+                "systemd-tmpfiles --create $rule")
+                    test -f "$rule"
+                    mkdir -p run/arber-ipc/{validator,bot} ;;
+                *) exit 97 ;;
+            esac
+        """)
+
+    def test_ipc_setup_and_repair(self):
+        self.linux_host()
+        calls = self.cli("init")
+        self.assertEqual(self.rule.read_text(), "d ./run/arber-ipc 0755 root root -\n"
+                         "d ./run/arber-ipc/validator 0700 1000 1000 -\n"
+                         "d ./run/arber-ipc/bot 0700 1000 1000 -\n")
+        self.assertEqual(calls.count("sudo "), 2)
+        self.assertEqual(self.cli("init").count("sudo "), 2)
+        bot = self.root / "run/arber-ipc/bot"
+        bot.rmdir()
+        calls = self.cli("init")
+        self.assertTrue(bot.is_dir())
+        self.assertEqual(calls.count("sudo "), 3)
+        self.assertEqual(calls.count("sudo -n install"), 1)
+        self.assertEqual(calls.count("docker image load"), 1)
+        self.assertEqual(self.cli("init", OWNER="0:0:700", ok=False).count("sudo "), 3)
+
+    def test_ipc_retry_preserves_existing_install(self):
+        self.linux_host()
+        self.cli("init", DENIED="yes", ok=False)
+        env = self.root / "node/.env"
+        settings = env.read_text() + "ARBER_MAX_POOLS=456\n"
+        env.write_text(settings)
+        marker = self.root / "node/data/marker"
+        marker.touch()
+        (self.root / "calls").write_text("")
+        calls = self.cli("init")
+        self.assertTrue(self.rule.is_file())
+        self.assertEqual(env.read_text(), settings)
+        self.assertTrue(marker.exists())
+        self.assertNotIn("docker ", calls)
+        self.assertNotIn("curl ", calls)
+
+    def test_skip_ipc_and_refuse_conflicts(self):
+        self.linux_host()
+        calls = self.cli("init", "--skip-ipc", "--local", "arber:1.2.3")
+        self.assertNotIn("sudo ", calls)
+        self.assertFalse(self.rule.exists())
+        self.rule.write_text("custom rule\n")
+        self.assertNotIn("sudo ", self.cli("init", ok=False))
+        self.assertEqual(self.rule.read_text(), "custom rule\n")
+        self.rule.unlink()
+        local = self.root / "node/arber-ipc.conf"
+        self.rule.symlink_to(local)
+        self.assertNotIn("sudo ", self.cli("init", ok=False))
+        self.rule.unlink()
+        local.write_text("custom rule\n")
+        self.assertNotIn("sudo ", self.cli("init", ok=False))
+        self.assertFalse(self.rule.exists())
+
+    def test_ipc_rejects_mismatched_or_incomplete_install(self):
+        self.linux_host()
+        self.cli("init", "--skip-ipc")
+        env = self.root / "node/.env"
+        original = env.read_text()
+        env.write_text(original + "ARBER_UID=1001\n")
+        self.assertNotIn("sudo ", self.cli("init", ok=False))
+        env.write_text(original)
+        (self.root / "node/compose.yaml").unlink()
+        self.assertNotIn("sudo ", self.cli("init", ok=False))
+        self.assertEqual(env.read_text(), original)
+        self.assertFalse(self.rule.exists())
 
     def test_bad_checksum_never_loads(self):
         for checksum in ("0" * 64 + "  arber.tar", self.checksum + "\nextra", "invalid"):

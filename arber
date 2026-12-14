@@ -56,8 +56,79 @@ release_image() {
         fail "Image version does not match $tag."
 }
 
+ipc_rules() {
+    cat <<EOF
+d /run/arber-ipc 0755 root root -
+d /run/arber-ipc/validator 0700 $uid $gid -
+d /run/arber-ipc/bot 0700 $uid $gid -
+EOF
+}
+
+ipc_dirs_ready() {
+    local dir expected missing=false
+    for dir in /run/arber-ipc /run/arber-ipc/validator /run/arber-ipc/bot; do
+        if [[ ! -e $dir && ! -L $dir ]]; then
+            missing=true
+            continue
+        fi
+        expected=$uid:$gid:700
+        if [[ $dir == /run/arber-ipc ]]; then expected=0:0:755; fi
+        [[ -d $dir && ! -L $dir && $(stat -c '%u:%g:%a' "$dir") == "$expected" ]] ||
+            fail "Unexpected IPC directory, owner or permissions at $dir. Inspect it before retrying."
+    done
+    [[ $missing == false && -w /run/arber-ipc/bot ]]
+}
+
+setup_ipc() {
+    local rule=/etc/tmpfiles.d/arber-ipc.conf ready=false
+    local elevate=(sudo)
+    if [[ $(uname -s) != Linux ]] || ! command -v systemd-tmpfiles >/dev/null; then
+        echo "IPC setup skipped. Use systemd-tmpfiles on the Linux validator host or create the directories as described in README.md." >&2
+        return
+    fi
+    # Never install arbitrary tmpfiles directives from an image or an editable file.
+    if [[ ! -f node/arber-ipc.conf || -L node/arber-ipc.conf ]] ||
+        ! ipc_rules | cmp -s - node/arber-ipc.conf ||
+        [[ $(sed -n 's/^ARBER_UID=//p' node/.env) != "$uid" || $(sed -n 's/^ARBER_GID=//p' node/.env) != "$gid" ]]; then
+        fail "IPC settings differ from UID $uid and GID $gid. Check node/.env and node/arber-ipc.conf as the validator user."
+    fi
+    if ipc_dirs_ready; then ready=true; fi
+    if [[ -e $rule || -L $rule ]]; then
+        if [[ ! -f $rule || -L $rule || $(stat -c '%u:%g:%a' "$rule") != 0:0:644 ]] ||
+            ! ipc_rules | cmp -s - "$rule"; then
+            fail "Refusing to overwrite $rule. Ask the administrator to compare it with node/arber-ipc.conf."
+        fi
+        if [[ $ready == true ]]; then
+            echo "IPC directories and boot rule are already in place."
+            return
+        fi
+    fi
+    command -v sudo >/dev/null || fail "Ask the administrator to install node/arber-ipc.conf as described in README.md."
+    if [[ ! -t 0 ]]; then elevate+=(-n); fi
+    echo "Using sudo to set up $rule and the /run/arber-ipc directories for UID $uid and GID $gid."
+    if [[ ! -e $rule ]]; then
+        ipc_rules | "${elevate[@]}" install -D -T -o root -g root -m 0644 /dev/stdin "$rule" ||
+            fail "IPC rule installation failed. Retry ./arber init or follow the manual steps in README.md."
+    fi
+    "${elevate[@]}" systemd-tmpfiles --create "$rule" ||
+        fail "IPC directory creation failed. Retry ./arber init or follow the manual steps in README.md."
+    ipc_dirs_ready || fail "IPC directories are unavailable. Check $rule and the validator UID."
+    echo "IPC directories are ready and will be recreated at boot."
+}
+
 install_kit() {
-    [[ ! -e node && ! -L node ]] || fail "node/ already exists. Keep it intact and follow the upgrade guide."
+    local skip_ipc=false
+    if [[ ${1:-} == --skip-ipc ]]; then
+        skip_ipc=true
+        shift
+    fi
+    if [[ -e node || -L node ]]; then
+        [[ $# == 0 && $skip_ipc == false && ! -L node && -f node/.env && -f node/compose.yaml && -f node/arber-ipc.conf ]] ||
+            fail "node/ already exists. Keep it intact and follow the upgrade guide."
+        echo "Keeping existing node/ files. Checking IPC setup only."
+        setup_ipc
+        return
+    fi
     docker compose version >/dev/null
     scratch=$(mktemp -d ./.arber-init.XXXXXXXX)
     container=
@@ -95,11 +166,7 @@ install_kit() {
     fi
     chmod 700 "$stage" "$stage/keys" "$stage/data"
     chmod 600 "$stage/.env"
-    cat > "$stage/arber-ipc.conf" <<EOF
-d /run/arber-ipc 0755 root root -
-d /run/arber-ipc/validator 0700 $uid $gid -
-d /run/arber-ipc/bot 0700 $uid $gid -
-EOF
+    ipc_rules > "$stage/arber-ipc.conf"
     cat > "$stage/vault-mev.example.json" <<'EOF'
 {
   "metrics_port": null,
@@ -113,6 +180,7 @@ EOF
     docker compose --env-file "$stage/.env" -p vault-mev-arber -f "$stage/compose.yaml" config --quiet
     mv "$stage" node
     echo "Created node/ for UID $uid and GID $gid. No service started."
+    if [[ $skip_ipc == false ]]; then setup_ipc; fi
     if [[ -f node/client-config.example.json ]]; then
         echo "Set ata_cleaner_destination_wallet in node/client-config.json, then run ./arber check."
     else
@@ -153,7 +221,7 @@ doctor() {
     requested=$(cpu_placement check)
     check_config
     [[ -d /run/arber-ipc/validator && -d /run/arber-ipc/bot ]] ||
-        fail "Install node/arber-ipc.conf with systemd-tmpfiles as described in README.md."
+        fail "Missing IPC directories. Run ./arber init again as the validator user to set them up."
     # Inspect the actual container mounts without consuming the single control connection.
     # shellcheck disable=SC2016
     "${compose[@]}" run --rm --no-deps --pull never -T --entrypoint /bin/sh arber -ec '
@@ -192,5 +260,5 @@ case "${1:-}" in
     stop) "${compose[@]}" stop ;;
     status) "${compose[@]}" ps -a ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
-    *) echo "Usage: ./arber init [--registry] [vX.Y.Z] | init --local arber:X.Y.Z | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
+    *) echo "Usage: ./arber init [--skip-ipc] [--registry] [vX.Y.Z] | init [--skip-ipc] --local arber:X.Y.Z | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
 esac

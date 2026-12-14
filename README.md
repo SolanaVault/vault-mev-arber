@@ -10,7 +10,8 @@ not start the bot. Use a dedicated payer and review the release before starting.
 ## Before you start
 
 - Use a Linux AMD64 host with Docker Engine, Docker Compose v2 or newer, Bash, curl,
-  sha256sum, Git and Python 3.8+ (standard library only). The commands below use systemd.
+  sha256sum, Git and Python 3.8+ (standard library only). Automatic socket directory
+  setup uses `sudo` and `systemd-tmpfiles`.
   Run `./arber` as the **non-root validator user** with access to the local Docker
   engine. Check that the numeric UID maps to the validator user on the host.
 - The validator needs built-in Vault MEV with [stream protocol v10](https://github.com/SolanaVault/vault-mev-api/tree/cfe5973d6a150d985788adaf9c88ed60469352f1).
@@ -32,10 +33,22 @@ verifies its SHA-256 checksum before loading it into Docker as `arber:X.Y.Z`.
 To select a specific version, use `./arber init vX.Y.Z`.
 
 The installer displays the version and creates `node/` with mode 0700, the
-Compose file, your UID and GID, and an environment file. It starts no service
-and refuses to overwrite an existing `node/` directory. It records the local image
-ID in `node/.image-id`. If the tag later points to a different image, the checks
-stop startup.
+Compose file, your UID and GID, and an environment file. It records the local
+image ID in `node/.image-id`. If the tag later points to a different image, the
+checks stop startup.
+
+Run `./arber init` as the validator user. When needed, it prompts for sudo to
+install `/etc/tmpfiles.d/arber-ipc.conf` and create the socket directories under
+`/run/arber-ipc`. Systemd recreates them at boot. No service starts or restarts.
+
+**Already installed or missed the sudo prompt?** Run `./arber init` again with
+no arguments. With an existing installation it only checks and repairs the socket
+setup. It preserves your image, settings, keys and data. A conflicting rule or
+unexpected directory owner or permissions will stop setup for review.
+
+For staging or administrator-managed hosts, use `./arber init --skip-ipc`
+(put `--skip-ipc` before any other arguments). Without a terminal, automatic
+setup uses `sudo -n` so it cannot wait for a password.
 
 ## CPU placement on the validator host
 
@@ -96,15 +109,23 @@ Once the validator and payer are ready, run `./arber doctor`. It also tests
 
 ## 2. Connect the local validator
 
-If your validator already uses the paths below, skip the corresponding changes.
-Inspect `node/arber-ipc.conf` and check its owner IDs, then create the socket directories
-and have systemd recreate them at boot.
+If `./arber init` set up the directories, go straight to the validator settings.
+
+**Manual directory setup** is only needed if automatic setup was skipped or
+unavailable. On a systemd host, have an administrator review `node/arber-ipc.conf`
+and verify the paths and numeric IDs against the validator user. Resolve any
+conflict with an existing rule before installing it.
 
 ```sh
-sudo install -m 0644 node/arber-ipc.conf /etc/tmpfiles.d/arber-ipc.conf
+sudo install -D -T -o root -g root -m 0644 node/arber-ipc.conf /etc/tmpfiles.d/arber-ipc.conf
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/arber-ipc.conf
 ```
 
+Without systemd, create `/run/arber-ipc` as root:root with mode 0755 and its
+`validator` and `bot` directories as the validator user and group with mode 0700.
+Repeat this at every boot before the validator starts.
+
+**Validator settings** can stay as they are if they already use the paths below.
 Merge the settings from `node/vault-mev.example.json` into your validator's Vault MEV
 configuration. Preserve any other validator settings. For a new installation you can
 use the example as a starting point. The validator takes an absolute path via
