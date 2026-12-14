@@ -86,9 +86,15 @@ install_kit() {
     mkdir "$stage/keys" "$stage/data"
     sed -e "s|^ARBER_IMAGE=.*|ARBER_IMAGE=$image|" -e "s/^ARBER_UID=.*/ARBER_UID=$uid/" \
         -e "s/^ARBER_GID=.*/ARBER_GID=$gid/" "$stage/.env.example" > "$stage/.env"
-    cp "$stage/client-config.example.json" "$stage/client-config.json"
+    # Older images, including 0.3.9, require a file mount. New images contain their settings.
+    if [[ -f $stage/client-config.example.json ]]; then
+        cp "$stage/client-config.example.json" "$stage/client-config.json"
+        chmod 600 "$stage/client-config.json"
+    elif ! grep -q '^ARBER_ATA_CLEANER_DESTINATION_WALLET=' "$stage/.env"; then
+        fail "Image lacks the required operator settings."
+    fi
     chmod 700 "$stage" "$stage/keys" "$stage/data"
-    chmod 600 "$stage/.env" "$stage/client-config.json"
+    chmod 600 "$stage/.env"
     cat > "$stage/arber-ipc.conf" <<EOF
 d /run/arber-ipc 0755 root root -
 d /run/arber-ipc/validator 0700 $uid $gid -
@@ -107,20 +113,29 @@ EOF
     docker compose --env-file "$stage/.env" -p vault-mev-arber -f "$stage/compose.yaml" config --quiet
     mv "$stage" node
     echo "Created node/ for UID $uid and GID $gid. No service started."
-    echo "Set ata_cleaner_destination_wallet in node/client-config.json, then run ./arber check."
+    if [[ -f node/client-config.example.json ]]; then
+        echo "Set ata_cleaner_destination_wallet in node/client-config.json, then run ./arber check."
+    else
+        echo "Set ARBER_ATA_CLEANER_DESTINATION_WALLET in node/.env, optionally set ARBER_MAX_POOLS, then run ./arber check."
+        echo "Warning: ./arber start enables live trading."
+    fi
 }
 
 check_config() {
-    [[ -f node/.env && -f node/client-config.json ]] || fail "Run ./arber init first."
+    [[ -f node/.env ]] || fail "Run ./arber init first."
     "${compose[@]}" config --quiet
     image=$(sed -n 's/^ARBER_IMAGE=//p' node/.env)
     if [[ -f node/.image-id ]]; then
         [[ $(docker image inspect --format '{{.Id}}' "$image") == "$(<node/.image-id)" ]] ||
             fail "The installed image changed. Reinstall the intended release in a fresh checkout."
     fi
+    local settings=(--env-file node/.env -e ARBER_APP_CPUS=)
+    if [[ -f node/client-config.example.json ]]; then
+        [[ -f node/client-config.json ]] || fail "This release needs node/client-config.json."
+        settings=(--mount "type=bind,src=$PWD/node/client-config.json,dst=/app/client-config.json,readonly")
+    fi
     docker run --rm --platform linux/amd64 --network none --pull never --read-only --cap-drop ALL \
-        --user "$uid:$gid" --mount "type=bind,src=$PWD/node/client-config.json,dst=/app/client-config.json,readonly" \
-        "$image" --check-config
+        --user "$uid:$gid" "${settings[@]}" "$image" --check-config
 }
 
 cpu_placement() {

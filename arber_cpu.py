@@ -188,9 +188,11 @@ def main():
     if "--configured" in sys.argv:
         try:
             service = json.load(sys.stdin)["services"]["arber"]
-            liquidation = json.loads(Path("node/client-config.json").read_text()).get("liquidation", {})
+            liquidation = {}
+            if Path("node/client-config.example.json").is_file():
+                liquidation = json.loads(Path("node/client-config.json").read_text()).get("liquidation", {})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            raise ValueError("Cannot read the Compose service or node/client-config.json.") from None
+            raise ValueError("Cannot read the Compose service or CPU settings.") from None
         required = placement(service, liquidation, online, siblings, cache, validator)
         if sys.argv[1] == "check":
             print(required)
@@ -202,4 +204,4 @@ if __name__ == "__main__":
     except (OSError, ValueError) as error:
         sys.exit(f"CPU check failed: {error}")
     except (TypeError, AttributeError):
-        sys.exit("CPU check failed. Review the CPU fields in node/client-config.json.")
+        sys.exit("CPU check failed. Review the CPU settings for this release.")

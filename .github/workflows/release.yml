@@ -58,9 +58,11 @@ jobs:
           python3 -B -m unittest discover -s tests
           ./arber cpus
           ./arber init --local "arber:${TAG#v}"
-          sed 's/REPLACE_WITH_YOUR_OWN_NON_PAYER_PUBLIC_KEY/So11111111111111111111111111111111111111112/' \
-            node/client-config.example.json > node/client-config.json
-          ./arber check
+          test ! -e node/client-config.json
+          test ! -e node/client-config.example.json
+          sed -i 's/^ARBER_ATA_CLEANER_DESTINATION_WALLET=.*/ARBER_ATA_CLEANER_DESTINATION_WALLET=So11111111111111111111111111111111111111112/' node/.env
+          echo 'ARBER_MAX_POOLS=1250' >> node/.env
+          ./arber check | grep -F 'max_pools=1250'
           ./arber cpus
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Publish and sign the exact version

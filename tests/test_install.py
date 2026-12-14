@@ -43,7 +43,11 @@ class InstallTests(unittest.TestCase):
                 "create "*) echo container ;;
                 "cp "*)
                     echo ARBER_IMAGE=arber > "$3/.env.example"
-                    echo '{}' > "$3/client-config.example.json"
+                    if [[ ${LEGACY:-} == yes ]]; then
+                        echo '{}' > "$3/client-config.example.json"
+                    else
+                        echo ARBER_ATA_CLEANER_DESTINATION_WALLET= >> "$3/.env.example"
+                    fi
                     touch "$3/compose.yaml" ;;
                 *) exit 72 ;;
             esac
@@ -70,7 +74,10 @@ class InstallTests(unittest.TestCase):
         self.assertIn("docker image load", calls)
         self.assertNotIn("docker pull", calls)
         self.assertIn("ARBER_IMAGE=arber:1.2.3", (self.root / "node/.env").read_text())
-        self.cli("check")
+        self.assertFalse(list((self.root / "node").glob("client-config*.json")))
+        calls = self.cli("check")
+        self.assertIn("--env-file node/.env -e ARBER_APP_CPUS=", calls)
+        self.assertNotIn("/app/client-config.json", calls)
         calls = self.cli("check", IMAGE_ID="changed", ok=False)
         self.assertEqual(calls.count("--check-config"), 1)
         self.cli("init", ok=False)
@@ -98,3 +105,8 @@ class InstallTests(unittest.TestCase):
         calls = self.cli("init", "--local", "arber:1.2.3")
         self.assertNotIn("curl ", calls)
         self.assertNotIn("docker pull", calls)
+
+    def test_existing_file_based_release(self):
+        self.cli("init", "--local", "arber:0.3.9", LEGACY="yes")
+        self.assertTrue((self.root / "node/client-config.json").is_file())
+        self.assertIn("dst=/app/client-config.json,readonly", self.cli("check"))

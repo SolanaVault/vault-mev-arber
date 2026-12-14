@@ -2,7 +2,10 @@
 
 Run Arber in Docker on the same host as your Vault MEV validator. The installer
 downloads a [versioned image](https://github.com/SolanaVault/vault-mev-arber/releases)
-and prepares the matching configuration. No registry login is required.
+and prepares the matching deployment files. No registry login is required.
+
+**Starting Arber enables live trading.** Installation and offline checks do
+not start the bot. Use a dedicated payer and review the release before starting.
 
 ## Before you start
 
@@ -29,7 +32,7 @@ verifies its SHA-256 checksum before loading it into Docker as `arber:X.Y.Z`.
 To select a specific version, use `./arber init vX.Y.Z`.
 
 The installer displays the version and creates `node/` with mode 0700, the
-Compose file, your UID and GID, and configuration templates. It starts no service
+Compose file, your UID and GID, and an environment file. It starts no service
 and refuses to overwrite an existing `node/` directory. It records the local image
 ID in `node/.image-id`. If the tag later points to a different image, the checks
 stop startup.
@@ -128,11 +131,21 @@ user access to these directories (mode 0700). Do not mount the host's whole `/tm
 
 ## 3. Configure and check the bot
 
-Edit `node/client-config.json`. Set `ata_cleaner_destination_wallet` to a wallet
-address you control, distinct from the payer. Never enter a seed phrase or keypair
-in this field. Review the trading limits, fees, RPC URL and WebSocket URL. The
-defaults use local ports 8899 and 8900. Keep credentials out of `node/.env`.
-You can validate the configuration before supplying a payer.
+Trading settings are built into the image. Edit `node/.env` and use plain values
+without quotes or shell expressions. The validator must provide local RPC on
+port 8899 and WebSocket on port 8900.
+
+| Variable | Value |
+| --- | --- |
+| `ARBER_ATA_CLEANER_DESTINATION_WALLET` | Required. Public address of a wallet you control, distinct from the payer. Token cleanup sends residual tokens here. |
+| `ARBER_MAX_POOLS` | Optional. The pool limit defaults to 7500. Use a positive integer to set a cap. Zero removes the cap and can increase memory use. |
+
+Keep keypairs, seed phrases and other secrets out of `node/.env`. Run the check
+before supplying a payer. Restart the container after changing settings.
+
+For **v0.3.9**, the installer instead creates `node/client-config.json`. Set
+`ata_cleaner_destination_wallet` and `max_pools` there and review that release's
+dry run and simulation settings before starting.
 
 ```sh
 ./arber check
@@ -152,8 +165,8 @@ protocol compatibility.
 
 ## 4. Start explicitly
 
-**Even with dry run and simulation enabled, startup may send account maintenance
-transactions.** Review the config and use an isolated test payer for the first run.
+**The live image can submit trades and account maintenance transactions as soon
+as it starts.** Use only the offline checks above to test setup without sending.
 
 ```sh
 ./arber start
@@ -186,8 +199,9 @@ cosign verify \
 ```
 
 To upgrade, prepare a separate checkout with the desired version. Stop the old
-instance and back up the entire `node/` directory securely. Review the new templates,
-migrate operator settings and keys, and preserve the data directory including budgets
+instance and back up the entire `node/` directory securely. Review the new defaults,
+transfer the destination and pool limit into the new `.env`, migrate keys and CPU
+settings, and preserve the data directory including budgets
 and recovery journals. Keep the new image reference. Run the checks before starting.
 Retain the previous kit and digest for rollback. Never run two instances against the
 same validator or payer.
