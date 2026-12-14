@@ -215,11 +215,17 @@ cpu_placement() {
     fi
 }
 
-doctor() {
+preflight() {
     [[ $(uname -sm) == 'Linux x86_64' ]] || fail "Run on the Linux AMD64 validator host."
-    local requested
+    local requested validator_status=0
+    # Report validator fixes even if the wallet or Docker settings aren't ready yet.
+    if [[ $1 == doctor ]]; then
+        command -v python3 >/dev/null || fail "Install Python 3 to check the validator."
+        python3 -B arber_validator.py || validator_status=$?
+    fi
     requested=$(cpu_placement check)
     check_config
+    [[ $validator_status == 0 ]] || fail "Resolve the validator errors above and rerun ./arber doctor."
     [[ -d /run/arber-ipc/validator && -d /run/arber-ipc/bot ]] ||
         fail "Missing IPC directories. Run ./arber init again as the validator user to set them up."
     # Inspect the actual container mounts without consuming the single control connection.
@@ -255,8 +261,8 @@ case "${1:-}" in
     init) shift; install_kit "$@" ;;
     cpus) cpu_placement show ;;
     check) check_config ;;
-    doctor) doctor ;;
-    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; doctor; "${compose[@]}" up -d --pull never ;;
+    doctor) preflight doctor ;;
+    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; preflight start; "${compose[@]}" up -d --pull never ;;
     stop) "${compose[@]}" stop ;;
     status) "${compose[@]}" ps -a ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;

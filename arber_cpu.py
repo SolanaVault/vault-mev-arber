@@ -77,11 +77,10 @@ def topology(root):
     return online, siblings, cache, rows
 
 
-def validator_cpus(proc, pid):
-    """Inspect allowed masks across threads, including workers that repinned themselves."""
+def validator_processes(proc, pid):
+    """Use the same validator selection for CPU planning and host diagnostics."""
     if pid and not re.fullmatch(r"[1-9][0-9]*", pid):
         raise ValueError("ARBER_VALIDATOR_PID must be a positive PID.")
-    found = set()
     processes = [proc / pid] if pid else proc.glob("[0-9]*")
     for process in processes:
         # Linux can truncate comm to 15 bytes. Renamed threads may need the executable name.
@@ -91,6 +90,14 @@ def validator_cpus(proc, pid):
                     continue
             except OSError:
                 continue
+        if process.is_dir():
+            yield process
+
+
+def validator_cpus(proc, pid):
+    """Inspect allowed masks across threads, including workers that repinned themselves."""
+    found = set()
+    for process in validator_processes(proc, pid):
         cpus = set()
         incomplete = False
         for status in (process / "task").glob("*/status"):

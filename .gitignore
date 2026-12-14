@@ -4,8 +4,10 @@
 !/README.md
 !/arber
 !/arber_cpu.py
+!/arber_validator.py
 !/tests/
 !/tests/test_arber_cpu.py
+!/tests/test_arber_validator.py
 !/tests/test_install.py
 !/.github/
 !/.github/workflows/

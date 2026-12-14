@@ -203,6 +203,29 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn("curl ", calls)
         self.assertNotIn("docker pull", calls)
 
+    def test_doctor_checks_validator_first_and_propagates_errors(self):
+        self.linux_host()
+        self.stub("uname", "echo 'Linux x86_64'")
+        self.stub("python3", r"""
+            case "$2" in
+                arber_validator.py) exit "${VALIDATOR_STATUS:-0}" ;;
+                arber_cpu.py) cat >/dev/null ;;
+                *) exit 99 ;;
+            esac
+        """)
+        self.cli("init", "--skip-ipc")
+        for directory in ("validator", "bot"):
+            (self.root / "run/arber-ipc" / directory).mkdir(parents=True)
+        self.assertNotIn("arber_validator.py", self.cli("check"))
+        (self.root / "calls").write_text("")
+        calls = self.cli("doctor", VALIDATOR_STATUS="1", ok=False)
+        self.assertLess(calls.index("arber_validator.py"), calls.index("--check-config"))
+        self.assertNotIn("arber-probe", calls)
+        calls = self.cli("doctor")
+        self.assertIn("arber-probe", calls)
+        self.assertNotIn(" up -d", calls)
+        self.assertNotIn("sudo ", calls)
+
     def test_existing_file_based_release(self):
         self.cli("init", "--local", "arber:0.3.9", LEGACY="yes")
         self.assertTrue((self.root / "node/client-config.json").is_file())

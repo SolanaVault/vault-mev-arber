@@ -140,6 +140,16 @@ Environment=TMPDIR=/run/arber-ipc/validator
 Apply changes during a planned validator restart. Wait for the validator to catch up.
 Use your normal validator maintenance procedure. The helper never restarts it.
 
+Arber also needs full JSON RPC on `127.0.0.1:8899` and WebSocket on port 8900.
+For a validator serving only local RPC clients, use these launch flags.
+
+```sh
+--rpc-port 8899 --full-rpc-api --private-rpc --rpc-bind-address 127.0.0.1
+```
+
+If other clients use this validator, preserve their access and verify that the
+loopback endpoints work before changing any bind address.
+
 | Location | Purpose |
 | --- | --- |
 | `/run/arber-ipc/validator/control` | File naming the current control socket |
@@ -153,8 +163,7 @@ user access to these directories (mode 0700). Do not mount the host's whole `/tm
 ## 3. Configure and check the bot
 
 Trading settings are built into the image. Edit `node/.env` and use plain values
-without quotes or shell expressions. The validator must provide local RPC on
-port 8899 and WebSocket on port 8900.
+without quotes or shell expressions.
 
 | Variable | Value |
 | --- | --- |
@@ -179,10 +188,33 @@ Install the separate bot payer at `node/keys/payer.json` with mode 0600. Keep
 ./arber doctor
 ```
 
-`./arber check` validates configuration offline. `./arber doctor` also checks
-CPU placement, container mounts, payer file access and both validator socket
-paths. It does not open a trading session or check funding, RPC health or
-protocol compatibility.
+`./arber check` validates configuration offline. `./arber doctor` also inspects
+the running validator, CPU placement, container mounts and payer file access.
+It reports validator issues first, even if you still need to configure the payer.
+
+### Diagnose the running validator
+
+Run `./arber doctor` on the validator host as the validator user. For a custom
+executable or multiple validators, select the intended PID for this command
+with `ARBER_VALIDATOR_PID=12345 ./arber doctor`, replacing `12345` with its PID.
+
+| What doctor checks | What to do if it reports a problem |
+| --- | --- |
+| Effective UID, startup `TMPDIR` and launch flags in Linux `/proc` | Check the validator service or launcher. Match its user to Arber and use the `TMPDIR` override above. |
+| File passed to `--vault-mev-config` | Merge the fields from `node/vault-mev.example.json` into that file. Keep other validator settings. |
+| Control and account sockets | Run `./arber init` for missing directories. Check for an existing bot and review validator startup logs for missing listeners. |
+| RPC `getHealth` and a WebSocket handshake | Check the RPC flags above. If the validator is catching up, wait and rerun `./arber doctor`. |
+
+**Warnings** flag launch settings to review or checks that could not be completed.
+The config on disk may have changed since startup. For JSON5 syntax or restricted
+`/proc` access, compare settings manually. **Errors** such as missing sockets or
+failed loopback probes make `doctor` exit unsuccessfully. After any required
+validator restart, wait for catch-up and rerun the checks.
+
+The probes use only the two loopback endpoints above. With custom endpoints in
+v0.3.9, check them manually. Doctor inspects Unix socket files and Linux listener
+state without taking the control connection. It never edits the validator,
+starts trading, or checks funding or stream protocol compatibility.
 
 ## 4. Start explicitly
 
