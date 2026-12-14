@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Install and check a Vault MEV Arber release on the validator host.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+fail() { echo "$*" >&2; exit 1; }
+uid=$(id -u)
+gid=$(id -g)
+[[ $uid != 0 ]] || fail "Run as the non-root validator user."
+# Use the operator files in this checkout, regardless of ambient Compose overrides.
+unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
+compose=(docker compose --env-file node/.env -p vault-mev-arber -f node/compose.yaml)
+
+install_kit() {
+    [[ ! -e node && ! -L node ]] || fail "node/ already exists. Keep it intact and follow the upgrade guide."
+    docker compose version >/dev/null
+    if [[ ${1:-} == --local ]]; then
+        [[ $# == 2 && $2 =~ ^arber:(sha-[0-9a-f]{12}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
+            fail "Expected --local arber:<version> from a verified archive."
+        image=$2
+    else
+        [[ $# -le 1 ]] || fail "Expected an optional vX.Y.Z."
+        path=latest/download
+        if [[ $# == 1 ]]; then
+            [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected vX.Y.Z."
+            path="download/$1"
+        fi
+        image=$(curl -fsSL --proto '=https' --proto-redir '=https' --max-time 60 \
+            "https://github.com/SolanaVault/vault-mev-arber/releases/$path/image.txt") ||
+            fail "Cannot retrieve the release. Check the version and published releases."
+        [[ $image =~ ^ghcr\.io/solanavault/vault-mev-arber@sha256:[0-9a-f]{64}$ ]] ||
+            fail "Unexpected release reference. No image pulled."
+        docker pull --platform linux/amd64 "$image"
+    fi
+    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image") == linux/amd64 ]] ||
+        fail "Expected a Linux AMD64 image."
+    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$image" --version)
+    read -r _ version _ <<< "$identity"
+    if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Vault MEV Arber v$version (linux/amd64)"
+    else
+        echo "Vault MEV Arber (linux/amd64)"
+    fi
+    stage=$(mktemp -d ./.arber-init.XXXXXXXX)
+    container=
+    trap 'if [[ -n $container ]]; then docker rm "$container" >/dev/null; fi; rm -rf -- "$stage"' EXIT
+    container=$(docker create --platform linux/amd64 --pull never "$image")
+    docker cp "$container:/opt/arber/operator/." "$stage/"
+    mkdir "$stage/keys" "$stage/data"
+    sed -e "s|^ARBER_IMAGE=.*|ARBER_IMAGE=$image|" -e "s/^ARBER_UID=.*/ARBER_UID=$uid/" \
+        -e "s/^ARBER_GID=.*/ARBER_GID=$gid/" "$stage/.env.example" > "$stage/.env"
+    cp "$stage/client-config.example.json" "$stage/client-config.json"
+    chmod 700 "$stage" "$stage/keys" "$stage/data"
+    chmod 600 "$stage/.env" "$stage/client-config.json"
+    cat > "$stage/arber-ipc.conf" <<EOF
+d /run/arber-ipc 0755 root root -
+d /run/arber-ipc/validator 0700 $uid $gid -
+d /run/arber-ipc/bot 0700 $uid $gid -
+EOF
+    cat > "$stage/vault-mev.example.json" <<'EOF'
+{
+  "metrics_port": null,
+  "ipc_control_path": "/run/arber-ipc/validator/control",
+  "get_account_socket": {
+    "enabled": true,
+    "socket_path": "/run/arber-ipc/validator/accounts.sock"
+  }
+}
+EOF
+    docker compose --env-file "$stage/.env" -p vault-mev-arber -f "$stage/compose.yaml" config --quiet
+    mv "$stage" node
+    echo "Created node/ for UID $uid and GID $gid. No service started."
+    echo "Set ata_cleaner_destination_wallet in node/client-config.json, then run ./arber check."
+}
+
+check_config() {
+    [[ -f node/.env && -f node/client-config.json ]] || fail "Run ./arber init first."
+    "${compose[@]}" config --quiet
+    image=$(sed -n 's/^ARBER_IMAGE=//p' node/.env)
+    docker run --rm --platform linux/amd64 --network none --pull never --read-only --cap-drop ALL \
+        --user "$uid:$gid" --mount "type=bind,src=$PWD/node/client-config.json,dst=/app/client-config.json,readonly" \
+        "$image" --check-config
+}
+
+cpu_placement() {
+    command -v python3 >/dev/null || fail "Install Python 3 to check CPU placement."
+    if [[ -f node/.env ]]; then
+        "${compose[@]}" config --format json | python3 -B arber_cpu.py "$1" --configured
+    else
+        python3 -B arber_cpu.py "$1"
+    fi
+}
+
+doctor() {
+    [[ $(uname -sm) == 'Linux x86_64' ]] || fail "Run on the Linux AMD64 validator host."
+    local requested
+    requested=$(cpu_placement check)
+    check_config
+    [[ -d /run/arber-ipc/validator && -d /run/arber-ipc/bot ]] ||
+        fail "Install node/arber-ipc.conf with systemd-tmpfiles as described in README.md."
+    # Inspect the actual container mounts without consuming the single control connection.
+    # shellcheck disable=SC2016
+    "${compose[@]}" run --rm --no-deps --pull never -T --entrypoint /bin/sh arber -ec '
+        fail() { echo "$*" >&2; exit 1; }
+        test "$(id -u)" != 0 || fail "Refusing root."
+        if test -n "$1"; then
+            # Linux can silently narrow a taskset mask to the container cgroup.
+            actual=$(taskset -c "$1" sed -n "s/^Cpus_allowed_list:[[:space:]]*//p" /proc/self/status) ||
+                fail "Container refused the requested CPUs $1."
+            test "$actual" = "$1" || fail "Container granted CPUs $actual, requested $1. Check parent cpusets."
+        fi
+        test -w "$TMPDIR" && test -w /app/data || fail "Check bot IPC and data ownership."
+        payer=/run/secrets/arber/payer.json
+        test -f "$payer" && test -s "$payer" && test -r "$payer" || fail "Missing or unreadable node/keys/payer.json."
+        control=/run/arber-ipc/validator/control
+        test -s "$control" && test -r "$control" || fail "Check the validator control path and UID."
+        socket=$(cat "$control")
+        case "$socket" in
+            /run/arber-ipc/validator/*) ;;
+            *) fail "Set validator TMPDIR=/run/arber-ipc/validator before starting the validator." ;;
+        esac
+        test -S "$socket" && test -w "$socket" || fail "Control socket missing or unavailable. Check for another bot."
+        test -S "$ARBER_EXTERNAL_REPLAY_GET_ACCOUNT_SOCKET_PATH" &&
+            test -w "$ARBER_EXTERNAL_REPLAY_GET_ACCOUNT_SOCKET_PATH" ||
+            fail "Check get_account_socket and matching validator UID."
+        echo "Container mounts, payer file access and validator socket paths checked."
+    ' arber-probe "$requested"
+}
+
+case "${1:-}" in
+    init) shift; install_kit "$@" ;;
+    cpus) cpu_placement show ;;
+    check) check_config ;;
+    doctor) doctor ;;
+    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; doctor; "${compose[@]}" up -d --pull never ;;
+    stop) "${compose[@]}" stop ;;
+    status) "${compose[@]}" ps -a ;;
+    logs) "${compose[@]}" logs --tail 100 -f ;;
+    *) echo "Usage: ./arber init [vX.Y.Z] | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
+esac

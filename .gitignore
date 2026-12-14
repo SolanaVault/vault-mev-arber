@@ -1,0 +1,11 @@
+# Keep local configuration, keys, data and downloaded images out of Git.
+*
+!/.gitignore
+!/README.md
+!/arber
+!/arber_cpu.py
+!/tests/
+!/tests/test_arber_cpu.py
+!/.github/
+!/.github/workflows/
+!/.github/workflows/release.yml

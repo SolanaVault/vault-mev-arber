@@ -1,0 +1,91 @@
+name: Publish Docker image for approved draft
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag (vX.Y.Z)
+        required: true
+        type: string
+      sha256:
+        description: Expected SHA-256 checksum of arber.tar
+        required: true
+        type: string
+
+permissions: {}
+concurrency: arber-docker-release
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'SolanaVault/vault-mev-arber' && github.ref == 'refs/heads/main' &&
+      github.ref_protected && vars.ARBER_RELEASES_ENABLED == 'true'
+    environment: arber-release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      TAG: ${{ inputs.tag }}
+      EXPECTED_SHA256: ${{ inputs.sha256 }}
+      IMAGE: ghcr.io/solanavault/vault-mev-arber
+    steps:
+      - name: Verify the approved draft and Docker archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          [[ $EXPECTED_SHA256 =~ ^[0-9a-f]{64}$ ]] || exit 1
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft,assets |
+            jq -e '.isDraft and ([.assets[].name] | sort == ["arber.tar","arber.tar.sha256"])'
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p arber.tar -p arber.tar.sha256
+          printf '%s  arber.tar\n' "$EXPECTED_SHA256" | cmp - arber.tar.sha256
+          sha256sum -c arber.tar.sha256
+          docker image load -i arber.tar
+          local_image="arber:${TAG#v}"
+          [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$local_image") == linux/amd64 ]] || exit 1
+          [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$local_image") == "${TAG#v}" ]] || exit 1
+          echo "LOCAL_ID=$(docker image inspect --format '{{.Id}}' "$local_image")" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: operator
+          persist-credentials: false
+      - name: Test the installer with the release image
+        run: |
+          cd operator
+          python3 -B -m unittest discover -s tests
+          ./arber cpus
+          ./arber init --local "arber:${TAG#v}"
+          sed 's/REPLACE_WITH_YOUR_OWN_NON_PAYER_PUBLIC_KEY/So11111111111111111111111111111111111111112/' \
+            node/client-config.example.json > node/client-config.json
+          ./arber check
+          ./arber cpus
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Publish and sign the exact version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ref="$IMAGE:${TAG#v}"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # A retry may resume an identical push. Never replace another image.
+          if docker pull "$ref" 2>pull.err; then
+            [[ $(docker image inspect --format '{{.Id}}' "$ref") == "$LOCAL_ID" ]] || exit 1
+          elif grep -Eiq 'manifest unknown|manifest_unknown|name unknown|name_unknown|404 Not Found|: not found$' pull.err; then
+            docker tag "$LOCAL_ID" "$ref"
+            docker push "$ref"
+            docker pull "$ref"
+            [[ $(docker image inspect --format '{{.Id}}' "$ref") == "$LOCAL_ID" ]] || exit 1
+          else
+            cat pull.err >&2
+            exit 1
+          fi
+          pinned=$(docker image inspect --format '{{json .RepoDigests}}' "$ref" |
+            jq -er --arg prefix "$IMAGE@" 'map(select(startswith($prefix))) | unique | select(length == 1) | .[0]')
+          [[ $pinned =~ ^ghcr\.io/solanavault/vault-mev-arber@sha256:[0-9a-f]{64}$ ]] || exit 1
+          cosign sign --yes "$pinned"
+          printf '%s\n' "$pinned" > image.txt
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" image.txt
+          echo "Image signed. Verify anonymous pull access and review the draft before publishing the GitHub release." >> "$GITHUB_STEP_SUMMARY"

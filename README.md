@@ -1,0 +1,186 @@
+# Vault MEV Arber
+
+Run Arber in Docker on the same host as your Vault MEV validator. The installer
+downloads a [versioned image](https://github.com/SolanaVault/vault-mev-arber/releases)
+and prepares the matching configuration. No registry login is required.
+
+## Before you start
+
+- Use a Linux AMD64 host with Docker Engine, Docker Compose v2 or newer, Bash, curl,
+  Git and Python 3.8+ (standard library only). The commands below use systemd.
+  Run `./arber` as the **non-root validator user** with access to the local Docker
+  engine. Check that the numeric UID maps to the validator user on the host.
+- The validator needs built-in Vault MEV with [stream protocol v10](https://github.com/SolanaVault/vault-mev-api/tree/cfe5973d6a150d985788adaf9c88ed60469352f1).
+  Arber uses local RPC, the account socket and two-way Unix socket connections.
+  An ordinary RPC endpoint alone cannot run it.
+- Use a dedicated test payer first. Never mount validator identity, voting keys or the
+  ledger. Only one bot can own the validator control connection at a time.
+
+## 1. Install the release
+
+```sh
+git clone https://github.com/SolanaVault/vault-mev-arber.git
+cd vault-mev-arber
+./arber init
+```
+
+`./arber init` pulls the image by the SHA-256 digest in the latest release's
+`image.txt`. It displays the version and creates `node/` with mode 0700, the
+Compose file, your UID and GID, and configuration templates. It starts no service
+and refuses to overwrite an existing `node/` directory. To select a specific
+release, use `./arber init vX.Y.Z`.
+
+## CPU placement on the validator host
+
+Run `./arber cpus` on the host. Before `init` it needs only Bash, Python 3 and
+Linux's `/sys` and `/proc` filesystems. After `init` it also checks the settings
+Compose resolves from `node/.env`. You can plan placement before supplying a payer.
+
+Each row represents a physical core when Linux reports sibling information. The
+**Logical CPUs** column lists the IDs you can assign. Two IDs on one row share a
+core through simultaneous multithreading (SMT). The **Shared L3 CPUs** column shows
+which IDs share cache. On AMD hosts this can help identify CCDs. Die IDs and L3
+groups do not always match physical CCD boundaries. A `?` means Linux did not
+expose that information.
+
+1. Reserve whole cores for the validator first, including SMT siblings. Docker's
+   CPU set limits Arber only. It does not reserve those CPUs from the validator.
+2. Choose a separate group for general Arber work. Keep quote workers together in
+   one L3 group when practical. Give the update thread a separate core and keep its
+   sibling free of competing work.
+3. Edit `node/.env` and use **logical CPU IDs** with commas and inclusive ranges,
+   without spaces. Keep the CPU lines commented out to use the host defaults.
+
+| Setting | Meaning |
+| --- | --- |
+| `ARBER_ALLOWED_CPUS` | Docker's outer limit. Include every application, quote, update and dedicated liquidation CPU. |
+| `ARBER_APP_CPUS` | Initial `taskset -c` mask for ordinary threads. Defaults to the container's allowed CPUs. |
+| `ARBER_QUOTE_CPUS` | Mask shared by the quote workers. Defaults to the initial mask. |
+| `ARBER_PIN_UPDATE_THREAD` | One logical CPU for account updates. Defaults to the initial mask. |
+
+**Example for a 16-core host with 32 logical CPUs.** Assume each core's two
+threads are numbered 16 apart. The validator uses CPUs 0–7 and 16–23. Arber uses
+8–11 and 24–27 for general work, 12–14 and 28–30 for quotes, and 15 for updates.
+CPU 31 stays free because it shares a core with CPU 15. Check your own sibling
+pairs with `./arber cpus` before choosing IDs.
+
+```dotenv
+ARBER_ALLOWED_CPUS=8-15,24-30
+ARBER_APP_CPUS=8-11,24-27
+ARBER_QUOTE_CPUS=12-14,28-30
+ARBER_PIN_UPDATE_THREAD=15
+```
+
+Run `./arber cpus` again after editing. The helper looks for `agave-validator` and
+`solana-validator` and combines the allowed CPUs of their visible threads. For
+a custom executable, run `export ARBER_VALIDATOR_PID=12345` in your shell with the
+actual PID before running the checks. The snapshot reports where threads *can* run.
+An unrestricted thread can make the validator mask cover the entire host.
+
+- **Errors stop startup** for malformed assignments, offline CPUs, pins outside
+  the Docker CPU set, or a container that cannot apply the complete mask.
+- **Warnings allow startup** for logical CPU overlap, shared SMT cores, quote
+  workers spanning L3 groups, or incomplete visibility. Review the validator's
+  own affinity settings if its mask overlaps. The helper never changes them.
+
+Once the validator and payer are ready, run `./arber doctor`. It also tests
+`taskset` inside a temporary container. Apply changes to a running bot with
+`./arber stop` followed by `./arber start` after reviewing the startup precautions below.
+
+## 2. Connect the local validator
+
+If your validator already uses the paths below, skip the corresponding changes.
+Inspect `node/arber-ipc.conf` and check its owner IDs, then create the socket directories
+and have systemd recreate them at boot.
+
+```sh
+sudo install -m 0644 node/arber-ipc.conf /etc/tmpfiles.d/arber-ipc.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/arber-ipc.conf
+```
+
+Merge the settings from `node/vault-mev.example.json` into your validator's Vault MEV
+configuration. Preserve any other validator settings. For a new installation you can
+use the example as a starting point. The validator takes an absolute path via
+`--vault-mev-config /absolute/path/to/vault-mev.json`. Set this environment variable
+on the **validator process** before it starts. For a systemd service, the override is
+
+```ini
+[Service]
+Environment=TMPDIR=/run/arber-ipc/validator
+```
+
+Apply changes during a planned validator restart. Wait for the validator to catch up.
+Use your normal validator maintenance procedure. The helper never restarts it.
+
+| Location | Purpose |
+| --- | --- |
+| `/run/arber-ipc/validator/control` | File naming the current control socket |
+| `/run/arber-ipc/validator/accounts.sock` | Local account service socket |
+| `/run/arber-ipc/bot` | Callback sockets created by Arber and opened by the validator |
+
+The validator directory is mounted read-only and the bot directory is writable. Their
+absolute paths must be identical inside and outside Docker. Give only the validator
+user access to these directories (mode 0700). Do not mount the host's whole `/tmp`.
+
+## 3. Configure and check the bot
+
+Edit `node/client-config.json`. Set `ata_cleaner_destination_wallet` to a wallet
+address you control, distinct from the payer. Never enter a seed phrase or keypair
+in this field. Review the trading limits, fees, RPC URL and WebSocket URL. The
+defaults use local ports 8899 and 8900. Keep credentials out of `node/.env`.
+You can validate the configuration before supplying a payer.
+
+```sh
+./arber check
+```
+
+Install the separate bot payer at `node/keys/payer.json` with mode 0600. Keep
+`node/data/` writable by this user. Stop any previous bot before the connection test.
+
+```sh
+./arber doctor
+```
+
+`./arber check` validates configuration offline. `./arber doctor` also checks
+CPU placement, container mounts, payer file access and both validator socket
+paths. It does not open a trading session or check funding, RPC health or
+protocol compatibility.
+
+## 4. Start explicitly
+
+**Even with dry run and simulation enabled, startup may send account maintenance
+transactions.** Review the config and use an isolated test payer for the first run.
+
+```sh
+./arber start
+./arber status
+./arber logs
+```
+
+The service uses host networking. Keep REST on `127.0.0.1:8787` and metrics on
+`127.0.0.1:9464`. Check `curl -fsS http://127.0.0.1:8787/readyz` after startup.
+A 503 can indicate a stale stream, stale executing Clock or a validation mirror
+that is still syncing. Check the logs and validator version. Restart Arber after
+every validator restart using `./arber stop` and `./arber start`.
+
+## Verify, upgrade or roll back
+
+For optional signature verification run the following against the installed digest.
+
+```sh
+cosign verify \
+  --certificate-identity https://github.com/SolanaVault/vault-mev-arber/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$(sed -n 's/^ARBER_IMAGE=//p' node/.env)"
+```
+
+For offline installation, download `arber.tar` and `arber.tar.sha256` from the same
+release. Check `sha256sum -c arber.tar.sha256`, run `docker image load -i arber.tar`,
+then use `./arber init --local arber:X.Y.Z` with the exact loaded tag.
+
+To upgrade, prepare a separate checkout with the desired version. Stop the old
+instance and back up the entire `node/` directory securely. Review the new templates,
+migrate operator settings and keys, and preserve the data directory including budgets
+and recovery journals. Keep the new image reference. Run the checks before starting.
+Retain the previous kit and digest for rollback. Never run two instances against the
+same validator or payer.
