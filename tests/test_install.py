@@ -1,4 +1,6 @@
 """Exercise the CLI without networking, a Docker daemon or a validator."""
+import errno
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import re
@@ -9,12 +11,27 @@ import tempfile
 import unittest
 
 
+def terminal_output(master):
+    data = bytearray()
+    while True:
+        try:
+            chunk = os.read(master, 8192)
+        except OSError as exc:
+            if exc.errno != errno.EIO:  # Linux signals PTY EOF with EIO.
+                raise
+            break
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data.decode().replace("\r\n", "\n")
+
+
 class InstallTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for name in ("arber", "arber_cpu.py", "arber_setup.py"):
+        for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py"):
             shutil.copy(Path(__file__).resolve().parents[1] / name, self.root)
         self.checksum = hashlib.sha256(b"archive").hexdigest() + "  arber.tar"
         self.stub("id", "echo 1000")
@@ -35,7 +52,13 @@ class InstallTests(unittest.TestCase):
         self.stub("docker", r"""
             case "$1 $2" in
                 "info "*) [[ -z ${NO_DOCKER:-} ]] || exit 73 ;;
-                "compose "*|"pull "*|"rm "*) ;;
+                "compose "*)
+                    if [[ $* == *arber-probe* && -n ${BAD_PROBE:-} ]]; then
+                        echo "Check bot IPC and data ownership."
+                        echo "sensitive" >&2
+                        exit 1
+                    fi ;;
+                "pull "*|"rm "*) ;;
                 "image load") echo "Loaded image: arber:1.2.3" ;;
                 "image inspect")
                     case "$4" in
@@ -44,7 +67,14 @@ class InstallTests(unittest.TestCase):
                         *Id*) echo "${IMAGE_ID:-original}" ;;
                         *) exit 71 ;;
                     esac ;;
-                "run "*) echo "Arber 1.2.3" ;;
+                "run "*)
+                    if [[ $* == *--check-config* ]]; then
+                        echo "sensitive" >&2
+                        [[ -z ${BAD_CONFIG:-} ]] || exit 1
+                        echo "Live trading settings, max_pools=7500"
+                    else
+                        echo "Arber 1.2.3"
+                    fi ;;
                 "create "*) echo container ;;
                 "cp "*)
                     echo ARBER_IMAGE=arber > "$3/.env.example"
@@ -64,13 +94,29 @@ class InstallTests(unittest.TestCase):
         path.write_text('#!/usr/bin/env bash\nset -eu\necho "' + name + ' $*" >> calls\n' + body)
         path.chmod(0o700)
 
-    def cli(self, *args, ok=True, stdin=subprocess.DEVNULL, **settings):
+    def cli(self, *args, ok=True, stdin=subprocess.DEVNULL, terminal=False, **settings):
         env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
         env.update(CHECKSUM=self.checksum, REFERENCE="ghcr.io/solanavault/vault-mev-arber@sha256:" + "a" * 64)
+        env.pop("NO_COLOR", None)
+        env["TERM"] = "xterm"
         env.update(settings)
-        proc = subprocess.run(["./arber", *args], cwd=self.root, env=env, stdin=stdin,
-                              capture_output=True, text=True, timeout=15)
-        self.output = proc.stdout + proc.stderr
+        if terminal:
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            # Drain the PTY while the child runs. A full buffer can block the CLI.
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                output = pool.submit(terminal_output, master)
+                try:
+                    proc = subprocess.run(["./arber", *args], cwd=self.root, env=env, stdin=stdin,
+                                          stdout=slave, stderr=slave, timeout=15)
+                finally:
+                    os.close(slave)
+                self.output = output.result()
+        else:
+            proc = subprocess.run(["./arber", *args], cwd=self.root, env=env, stdin=stdin,
+                                  capture_output=True, text=True, timeout=15)
+            self.output = proc.stdout + proc.stderr
+            self.assertNotIn("\033[", self.output)
         self.assertEqual(proc.returncode == 0, ok, proc.stderr)
         self.assertFalse(list(self.root.glob(".arber-init.*")))
         return (self.root / "calls").read_text()
@@ -246,28 +292,103 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn("curl ", calls)
         self.assertNotIn("docker pull", calls)
 
-    def test_doctor_checks_validator_first_and_propagates_errors(self):
+    def installed_host(self):
         self.linux_host()
         self.stub("uname", "echo 'Linux x86_64'")
         self.stub("python3", r"""
             case "$2" in
-                arber_validator.py) exit "${VALIDATOR_STATUS:-0}" ;;
-                arber_cpu.py) cat >/dev/null ;;
+                arber_validator.py)
+                    case "$3" in
+                        launch)
+                            echo "Validator PID 42"
+                            if [[ -n ${LAUNCH_WARNING:-} ]]; then echo "Check --rpc-port 8899."; exit 3; fi ;;
+                        ipc)
+                            if [[ -n ${IPC_ERROR:-} ]]; then echo "Run ./arber init."; exit 1; fi ;;
+                        rpc)
+                            if [[ -n ${RPC_ERROR:-} ]]; then echo "Wait for catch-up."; exit 1; fi ;;
+                        websocket) ;;
+                        *) exit 98 ;;
+                    esac ;;
+                arber_cpu.py)
+                    cat >/dev/null
+                    if [[ -n ${CPU_ERROR:-} ]]; then echo "CPU outside allowed mask." >&2; exit 1; fi
+                    echo "2-4,9"
+                    if [[ -n ${CPU_WARNING:-} ]]; then echo "Shared SMT siblings."; exit 3; fi ;;
                 *) exit 99 ;;
             esac
         """)
         self.cli("init", "--skip-ipc", "--skip-cpu")
         for directory in ("validator", "bot"):
             (self.root / "run/arber-ipc" / directory).mkdir(parents=True)
+        (self.root / "node/keys/payer.json").write_text("placeholder")
+        (self.root / "calls").write_text("")
+
+    def test_doctor_checks_validator_first_and_propagates_errors(self):
+        self.installed_host()
         self.assertNotIn("arber_validator.py", self.cli("check"))
         (self.root / "calls").write_text("")
-        calls = self.cli("doctor", VALIDATOR_STATUS="1", ok=False)
+        calls = self.cli("doctor", IPC_ERROR="1", RPC_ERROR="1", BAD_CONFIG="1", ok=False)
         self.assertLess(calls.index("arber_validator.py"), calls.index("--check-config"))
         self.assertNotIn("arber-probe", calls)
+        for hint in ("Run ./arber init", "Wait for catch-up", "WebSocket handshake",
+                     "ARBER_ATA_CLEANER_DESTINATION_WALLET", "Container test skipped", "Errors 3", "rerun ./arber doctor"):
+            self.assertIn(hint, self.output)
+        self.assertNotIn("sensitive", self.output)
         calls = self.cli("doctor")
-        self.assertIn("arber-probe", calls)
+        self.assertIn("arber-probe 2-4,9", calls)
         self.assertNotIn(" up -d", calls)
         self.assertNotIn("sudo ", calls)
+        self.assertIn("All checks passed", self.output)
+        self.assertIn("7500", self.output)
+        self.assertNotIn("sensitive", self.output)
+        steps = re.findall(r"^  (\d+)  .+? \.\.\. +OK  ", self.output, re.M)
+        self.assertEqual(list(map(int, steps)), list(range(1, 14)))
+
+    def test_doctor_warnings_remain_advisory(self):
+        self.installed_host()
+        calls = self.cli("doctor", LAUNCH_WARNING="1", CPU_WARNING="1")
+        self.assertIn("arber-probe 2-4,9", calls)
+        self.assertNotIn("SMT", calls)
+        for hint in ("--rpc-port 8899", "Shared SMT siblings", "./arber cpus", "Warnings 2", "Errors 0"):
+            self.assertIn(hint, self.output)
+        self.assertNotIn("All checks passed", self.output)
+
+    def test_doctor_config_and_cpu_errors_stop_the_container_probe(self):
+        self.installed_host()
+        for settings, hint in (({"CPU_ERROR": "1"}, "CPU outside"), ({"NO_DOCKER": "1"}, "docker info"),
+                               ({"IMAGE_ID": "changed"}, "Image missing"), ({"BAD_CONFIG": "1"}, "./arber check")):
+            calls = self.cli("doctor", ok=False, **settings)
+            self.assertNotIn("arber-probe", calls)
+            self.assertIn(hint, self.output)
+            self.assertNotIn("sensitive", self.output)
+        (self.root / "node/keys/payer.json").unlink()
+        self.assertNotIn("arber-probe", self.cli("doctor", ok=False))
+        self.assertIn("node/keys/payer.json", self.output)
+
+    def test_doctor_reports_container_failures(self):
+        self.installed_host()
+        self.cli("doctor", BAD_PROBE="1", ok=False)
+        self.assertIn("Check bot IPC and data ownership", self.output)
+        self.assertIn("Errors 1", self.output)
+        self.assertNotIn("sensitive", self.output)
+
+    def test_status_colors_for_terminal_only(self):
+        self.cli("init", terminal=True)
+        self.assertIn("\033[32mOK\033[0m", self.output)
+        self.assertIn("\033[33mWARNING\033[0m", self.output)
+        self.cli("init", "v1.2.3", terminal=True, ok=False)
+        self.assertIn("\033[31mERROR\033[0m", self.output)
+
+    def test_doctor_terminal_colors_and_opt_out(self):
+        self.installed_host()
+        settings = dict(terminal=True, ok=False, LAUNCH_WARNING="1", RPC_ERROR="1")
+        self.cli("doctor", **settings)
+        for code, label in ((32, "OK"), (33, "WARNING"), (31, "ERROR")):
+            self.assertIn(f"\033[{code}m{label}\033[0m", self.output)
+        for override in ({"NO_COLOR": "1"}, {"TERM": "dumb"}):
+            self.cli("doctor", **settings, **override)
+            self.assertIn("WARNING", self.output)
+            self.assertNotIn("\033[", self.output)
 
     def test_existing_file_based_release(self):
         self.cli("init", "--local", "arber:0.3.9", LEGACY="yes")

@@ -22,6 +22,13 @@ PROC = Path("/proc")
 NODE = Path("node")
 
 
+def status(label, message, indent=""):
+    if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
+        color = {"OK": 32, "WARNING": 33, "ERROR": 31}[label]
+        label = f"\033[{color}m{label}\033[0m"
+    print(f"{indent}{label}  {message}")
+
+
 def substep(label):
     print(f"      {label + ' ...':44}", end=" ", flush=True)
 
@@ -82,17 +89,17 @@ def inspect_host(show=True):
         if value and value != "(null)":
             eligible -= cpu_list(value, name, HOST_LIMIT)
     if show:
-        print(f"OK  {len(rows)} cores, {len(online)} logical CPUs, {len(set(cache.values()))} L3 groups reported")
+        status("OK", f"{len(rows)} cores, {len(online)} logical CPUs, {len(set(cache.values()))} L3 groups reported")
         substep("Checking validator thread affinity")
     masks = validator_masks(PROC, os.environ.get("ARBER_VALIDATOR_PID"))
     if show:
-        print("OK  " + " | ".join(f"PID {pid} allows {ranges(mask)}" for pid, mask in masks.items()))
+        status("OK", " | ".join(f"PID {pid} allows {ranges(mask)}" for pid, mask in masks.items()))
         substep("Selecting separate physical cores")
     plan = recommend(siblings, cache, eligible, set().union(*masks.values()))
     if show:
-        print(f"OK  Proposed Docker CPUs {plan[ALLOWED]}")
+        status("OK", f"Proposed Docker CPUs {plan[ALLOWED]}")
         if len(cache) < len(online):
-            print("      WARNING  L3 topology incomplete. Review cache placement with ./arber cpus.")
+            status("WARNING", "L3 topology incomplete. Review cache placement with ./arber cpus.", "      ")
         print(f"        General threads    {plan[APP]}")
         print(f"        Quote workers      {plan[QUOTE]}  ({plan[WORKERS]} workers)")
         print(f"        Account updates    {plan[UPDATE]}  (dedicated core)")
@@ -190,7 +197,7 @@ def configure(yes):
         raise ValueError(f"Existing RAYON_NUM_THREADS setting. Review it and use {WORKERS} in node/.env before retrying.")
     if found == plan:
         substep("Checking saved CPU settings")
-        print("OK  Plan already applied")
+        status("OK", "Plan already applied")
         return 0
     if (NODE / "client-config.example.json").exists():
         raise ValueError("File-based release. Review any extra worker pins with ./arber cpus and set CPU masks manually.")
@@ -199,7 +206,7 @@ def configure(yes):
         for key, value in found.items():
             print(f"        {key}={value}")
     if (yes and found) or (not yes and not sys.stdin.isatty()):
-        print("      WARNING  CPU settings unchanged. Rerun ./arber init in a terminal without --yes to review this plan.")
+        status("WARNING", "CPU settings unchanged. Rerun ./arber init in a terminal without --yes to review this plan.", "      ")
         return 2
     if not yes:
         action = "Replace existing Arber CPU settings" if found else "Save this plan in node/.env"
@@ -212,7 +219,7 @@ def configure(yes):
             return 0
     substep("Testing Docker cpuset and taskset")
     backup = save(NODE, original, updated, snapshot)
-    print("OK  Saved node/.env")
+    status("OK", "Saved node/.env")
     print(f"      Previous settings saved in node/{backup}")
     print("      If Arber is running, restart it when ready to apply the new settings.")
     return 0
@@ -222,15 +229,16 @@ if __name__ == "__main__":
     try:
         sys.exit(configure("--yes" in sys.argv[1:]))
     except UnicodeError:
-        sys.exit("ERROR  Check that node/.env contains UTF-8 text and rerun ./arber init.")
+        status("ERROR", "Check that node/.env contains UTF-8 text and rerun ./arber init.")
+        sys.exit(1)
     except KeyboardInterrupt:
         sys.exit("\n      Setup interrupted. Run ./arber init to review the saved settings.")
     except ValueError as error:
-        print(f"WARNING  {error}")
+        status("WARNING", error)
         sys.exit(2)
     except RuntimeError as error:
-        print(f"ERROR  {error} CPU settings unchanged.")
+        status("ERROR", f"{error} CPU settings unchanged.")
         sys.exit(1)
     except (OSError, KeyError, TypeError, AttributeError):
-        print("ERROR  Check host CPU access, node/.env and Docker Compose settings. Rerun ./arber init.")
+        status("ERROR", "Check host CPU access, node/.env and Docker Compose settings. Rerun ./arber init.")
         sys.exit(1)

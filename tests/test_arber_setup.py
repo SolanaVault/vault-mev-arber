@@ -23,6 +23,17 @@ def host(n, group_size):
 
 
 class PlanTests(unittest.TestCase):
+    def test_setup_status_respects_terminal_and_no_color(self):
+        for is_tty, env, color in ((True, {}, True), (False, {}, False), (True, {"NO_COLOR": "1"}, False),
+                                  (True, {"TERM": "dumb"}, False)):
+            output = io.StringIO()
+            with patch.dict(os.environ, env, clear=True), redirect_stdout(output), \
+                    patch.object(output, "isatty", return_value=is_tty):
+                for label in ("OK", "WARNING", "ERROR"):
+                    setup.status(label, "example")
+            for label, code in (("OK", 32), ("WARNING", 33), ("ERROR", 31)):
+                self.assertEqual(f"\033[{code}m{label}\033[0m" in output.getvalue(), color)
+
     def test_hot_workers_share_cache_and_update_core_is_exclusive(self):
         siblings, cache, online = host(16, 4)
         plan = setup.recommend(siblings, cache, online, {0, 1, 2, 3, 4, 5, 6})

@@ -54,7 +54,7 @@ def config_issues(filename):
     if not isinstance(config, dict):
         yield "The --vault-mev-config file must contain an object. Compare it with node/vault-mev.example.json."
         return
-    print(f"Vault MEV config on disk: {ascii(filename)}", flush=True)
+    print(f"Vault MEV config on disk  {ascii(filename)}")
     if config.get("ipc_control_path") != str(IPC / "control"):
         yield f"Set ipc_control_path to {IPC}/control in the Vault MEV config."
     account = config.get("get_account_socket")
@@ -91,29 +91,26 @@ def launch_issues(process, uid, local_rpc):
             yield "Check --rpc-bind-address. Arber needs RPC on 127.0.0.1. Preserve access for any other clients."
 
 
-def inspect_process(proc, pid, uid, local_rpc):
+def inspect_process(proc, pid, uid, local_rpc, notice=warn):
     processes = list(validator_processes(proc, pid))
     if not processes:
-        warn("No visible validator. Check that it is running. For a custom binary, "
-             "export ARBER_VALIDATOR_PID with the validator PID and rerun ./arber doctor.")
+        notice("No visible validator. Check that it is running. For a custom binary, "
+               "export ARBER_VALIDATOR_PID with the validator PID and rerun ./arber doctor.")
     elif len(processes) > 1:
         ids = ", ".join(p.name for p in processes)
-        warn(f"Multiple validator PIDs ({ids}). Set ARBER_VALIDATOR_PID to the intended PID and rerun ./arber doctor.")
+        notice(f"Multiple validator PIDs ({ids}). Set ARBER_VALIDATOR_PID to the intended PID and rerun ./arber doctor.")
     else:
         process = processes[0]
-        print(f"Checking validator PID {process.name}", flush=True)
+        print(f"Validator PID {process.name}")
         issues = list(launch_issues(process, uid, local_rpc))
         for issue in issues:
-            warn(issue)
+            notice(issue)
         if issues:
             unit = re.search(r":/system\.slice/([a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service)$",
                              read(process / "cgroup"), re.M)
             if unit:
-                print(f"Review the launcher for {unit[1]}. For a system override use sudo systemctl edit {unit[1]}.")
-            print("Apply any validator service or config changes during a planned restart, then wait for catch-up.",
-                  flush=True)
-        else:
-            print("Validator launch settings and Vault MEV config match the expected settings.")
+                notice(f"Review the launcher for {unit[1]}. For a system override use sudo systemctl edit {unit[1]}.")
+            notice("Apply validator changes during a planned restart, then wait for catch-up.")
 
 
 def ipc_listeners(table):
@@ -132,13 +129,14 @@ def ipc_listeners(table):
         return None
 
 
-def ipc_errors(table=Path("/proc/net/unix")):
+def ipc_errors(table=Path("/proc/net/unix"), notice=warn):
     if not IPC.is_dir() or not (IPC.parent / "bot").is_dir():
         yield "Missing IPC directories. Run ./arber init as the validator user before starting the validator."
         return
     listeners = ipc_listeners(table)
     if listeners is None:
-        warn("Cannot verify Unix listeners in /proc/net/unix. Checking socket files and permissions only.")
+        notice("Cannot verify Unix listeners in /proc/net/unix. Only socket files and permissions were checked. "
+               "Check listener access on the validator host.")
     # The control file names a one-shot socket. Opening it would take the bot's connection.
     try:
         name = os.fsdecode(read_file(IPC / "control", 4096)).rstrip("\n")
@@ -198,6 +196,9 @@ def rpc_errors():
             yield "RPC getHealth on 127.0.0.1:8899 did not return ok. Check validator logs and wait for catch-up."
     except (OSError, ValueError, RecursionError, http.client.HTTPException):
         yield f"No valid RPC response on 127.0.0.1:8899. For a local-only validator RPC use {RPC_FLAGS}."
+
+
+def websocket_errors():
     try:
         if not websocket_ready():
             yield "WebSocket upgrade failed on 127.0.0.1:8900. Check --full-rpc-api and port conflicts."
@@ -205,35 +206,41 @@ def rpc_errors():
         yield "Cannot reach WebSocket on 127.0.0.1:8900. Check --rpc-port 8899, --full-rpc-api and the RPC bind address."
 
 
-def main():
-    local_rpc = True
-    if Path("node/client-config.example.json").is_file():
-        try:
-            config = json.loads(read_file("node/client-config.json"))
-            local_rpc = (isinstance(config, dict) and config.get("rpc") == "http://127.0.0.1:8899"
-                         and config.get("wss") == "ws://127.0.0.1:8900")
-        except (OSError, ValueError, RecursionError):
-            local_rpc = False
-    inspect_process(Path("/proc"), os.environ.get("ARBER_VALIDATOR_PID"), os.geteuid(), local_rpc)
-    errors = list(ipc_errors())
-    if not errors:
-        print("Validator control and account socket paths are accessible.")
-    if local_rpc:
-        rpc = list(rpc_errors())
-        if not rpc:
-            print("Local RPC getHealth and WebSocket handshake passed.")
-        errors.extend(rpc)
+def uses_local_rpc():
+    if not Path("node/client-config.example.json").is_file():
+        return True
+    try:
+        config = json.loads(read_file("node/client-config.json"))
+        return (isinstance(config, dict) and config.get("rpc") == "http://127.0.0.1:8899"
+                and config.get("wss") == "ws://127.0.0.1:8900")
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def main(check):
+    """Run one numbered doctor check. Exit 3 means advisory, 1 means failure."""
+    warnings, errors = [], []
+    if check == "launch":
+        inspect_process(Path("/proc"), os.environ.get("ARBER_VALIDATOR_PID"), os.geteuid(),
+                        uses_local_rpc(), notice=warnings.append)
+    elif check == "ipc":
+        errors.extend(ipc_errors(notice=warnings.append))
+    elif check in ("rpc", "websocket"):
+        if uses_local_rpc():
+            errors.extend(rpc_errors() if check == "rpc" else websocket_errors())
+        else:
+            warnings.append("Loopback probe skipped. Check the custom endpoints in node/client-config.json manually.")
     else:
-        warn("Skipping loopback probes. Check the RPC and WebSocket settings in node/client-config.json manually.")
-    for error in errors:
-        print(f"Error: {error}", file=sys.stderr)
-    return 1 if errors else 0
+        raise ValueError("Run ./arber doctor to check the validator.")
+    for message in errors + warnings:
+        print(message)
+    return 1 if errors else 3 if warnings else 0
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main())
-    except ValueError:
-        sys.exit("ARBER_VALIDATOR_PID must be a positive PID.")
+        sys.exit(main(sys.argv[1] if len(sys.argv) == 2 else ""))
+    except ValueError as error:
+        sys.exit(str(error))
     except OSError:
         sys.exit("Cannot inspect the validator. Check permissions and rerun ./arber doctor as the validator user.")

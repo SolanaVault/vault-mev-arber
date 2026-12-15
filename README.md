@@ -41,6 +41,10 @@ Each step reports **OK**, **WARNING** or **ERROR**. A warning includes a next
 step and lets setup continue. An error stops setup. Run as the validator user
 and review the two prompts. Pressing Enter declines a change.
 
+In a terminal, `init` and `doctor` show **OK** in green, **WARNING** in yellow
+and **ERROR** in red. Redirected output stays plain. Use `NO_COLOR=1 ./arber doctor`
+or `NO_COLOR=1 ./arber init` to disable color in a terminal.
+
 1. If needed, approve using sudo to install `/etc/tmpfiles.d/arber-ipc.conf`
    and create the socket directories under `/run/arber-ipc`. Systemd recreates
    them at boot. Conflicting rules, owners or permissions stop setup for review.
@@ -245,6 +249,24 @@ Install the separate bot payer at `node/keys/payer.json` with mode 0600. Keep
 the running validator, CPU placement, container mounts and payer file access.
 It reports validator issues first, even if you still need to configure the payer.
 
+### Read the diagnostic report
+
+Each numbered line shows what was checked, followed by the result. Look below
+a warning or error for the cause and the next step. For example, a healthy
+RPC can still have a failing WebSocket endpoint.
+
+```text
+  05  Checking local RPC health ...                OK  127.0.0.1:8899 returned ok
+  06  Checking WebSocket handshake ...             ERROR  Handshake failed
+      WebSocket upgrade failed on 127.0.0.1:8900. Check --full-rpc-api and port conflicts.
+```
+
+The summary counts checks. Several hints under one step count as one result.
+Warnings allow the remaining checks to run and return exit code 0 if all
+required checks pass. Errors return exit code 1. Doctor continues independent
+checks and skips the container test if a prerequisite fails. Correct the
+errors and rerun `./arber doctor`. It never starts Arber.
+
 ### Diagnose the running validator
 
 Run `./arber doctor` on the validator host as the validator user. For a custom
@@ -258,11 +280,9 @@ with `ARBER_VALIDATOR_PID=12345 ./arber doctor`, replacing `12345` with its PID.
 | Control and account sockets | Run `./arber init` for missing directories. If the socket is outside the mount despite the correct `ipc_control_path`, upgrade the validator. Check for another bot and review startup logs for missing listeners. |
 | RPC `getHealth` and a WebSocket handshake | Check the RPC flags above. If the validator is catching up, wait and rerun `./arber doctor`. |
 
-**Warnings** flag launch settings to review or checks that could not be completed.
 The config on disk may have changed since startup. For JSON5 syntax or restricted
-`/proc` access, compare settings manually. **Errors** such as missing sockets or
-failed loopback probes make `doctor` exit unsuccessfully. After any required
-validator restart, wait for catch-up and rerun the checks.
+`/proc` access, compare settings manually. After any required validator restart,
+wait for catch-up and rerun the checks.
 
 The probes use only the two loopback endpoints above. With custom endpoints in
 v0.3.9, check them manually. Doctor inspects Unix socket files and Linux listener

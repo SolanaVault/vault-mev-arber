@@ -46,7 +46,7 @@ def read(path):
         return ""
 
 
-def topology(root, *, strict=False):
+def topology(root, *, strict=False, notice=warn):
     online = cpu_list(read(root / "online"), "Linux online CPUs", HOST_LIMIT)
     siblings, cache, rows = {}, {}, []
     missing_smt = False
@@ -77,7 +77,7 @@ def topology(root, *, strict=False):
         rows.append([n if n and n != "-1" else "?" for n in ids] +
                     [ranges(threads), shared or "?"])
     if missing_smt:
-        warn("Missing SMT topology for some CPUs. Sibling checks are incomplete.")
+        notice("Missing SMT topology for some CPUs. Sibling checks are incomplete.")
     return online, siblings, cache, rows
 
 
@@ -112,22 +112,25 @@ def thread_affinity(process):
     return cpus, complete and bool(cpus)
 
 
-def validator_cpus(proc, pid):
+def validator_cpus(proc, pid, *, notice=warn, summary=None):
     """Inspect allowed masks across threads, including workers that repinned themselves."""
     found = set()
     for process in validator_processes(proc, pid):
         cpus, complete = thread_affinity(process)
         if not complete:
-            warn(f"Some validator threads for PID {process.name} were unreadable or exited.")
+            notice(f"Some validator threads for PID {process.name} were unreadable or exited.")
         if cpus:
-            print(f"Validator PID {process.name} can run on {ranges(cpus)}", file=sys.stderr)
+            if summary is None:
+                print(f"Validator PID {process.name} can run on {ranges(cpus)}", file=sys.stderr)
+            else:
+                summary.append(f"Validator PID {process.name} can use CPUs {ranges(cpus)}")
             found.update(cpus)
     if not found:
-        warn("No readable validator affinity. Overlap unknown. Set ARBER_VALIDATOR_PID for a custom process.")
+        notice("No readable validator affinity. Overlap unknown. Set ARBER_VALIDATOR_PID for a custom process.")
     return found
 
 
-def placement(service, liquidation, online, siblings, cache, validator):
+def placement(service, liquidation, online, siblings, cache, validator, *, notice=warn, summary=None):
     env = service.get("environment", {})
     allowed, app, quote, update = ("ARBER_ALLOWED_CPUS", "ARBER_APP_CPUS",
                                     "ARBER_QUOTE_CPUS", "ARBER_PIN_UPDATE_THREAD")
@@ -165,7 +168,10 @@ def placement(service, liquidation, online, siblings, cache, validator):
             raise ValueError(f"{name} uses CPUs {ranges(ids - permitted)} outside {allowed}.")
     required = set().union(*masks.values())
     general = masks.get(app, permitted)
-    if not required:
+    if summary is not None:
+        summary.append(f"General threads {ranges(general)}    Quote workers {ranges(masks.get(quote, general))}"
+                       f"    Account updates {ranges(masks.get(update, general))}")
+    elif not required:
         print("No CPU placement configured. Docker defaults apply.", file=sys.stderr)
     else:
         print(f"General threads {ranges(general)}", file=sys.stderr)
@@ -179,21 +185,25 @@ def placement(service, liquidation, online, siblings, cache, validator):
     for (a, left), (b, right) in combinations(groups.items(), 2):
         overlap = left & right
         if overlap:
-            warn(f"{a} and {b} can share logical CPUs {ranges(overlap)}.")
+            notice(f"{a} and {b} can share logical CPUs {ranges(overlap)}.")
         adjacent = {cpu for cpu in left - right if siblings.get(cpu, set()) & right}
         if adjacent:
-            warn(f"{a} CPUs {ranges(adjacent)} have SMT siblings in {b}.")
+            notice(f"{a} CPUs {ranges(adjacent)} have SMT siblings in {b}.")
     if len({cache[c] for c in masks.get(quote, set()) if c in cache}) > 1:
-        warn(f"{quote} spans multiple L3 groups. Consider keeping quote workers together.")
+        notice(f"{quote} spans multiple L3 groups. Consider keeping quote workers together.")
     return ranges(required)
 
 
 def main():
-    if sys.argv[1:] not in (["show"], ["show", "--configured"], ["check", "--configured"]):
+    if sys.argv[1:] not in (["show"], ["show", "--configured"], ["check", "--configured"], ["doctor", "--configured"]):
         raise ValueError("Run ./arber init first, or use ./arber cpus to inspect the host.")
     if not sys.platform.startswith("linux"):
         raise ValueError("Run ./arber cpus and ./arber doctor on the Linux validator host.")
-    online, siblings, cache, rows = topology(Path("/sys/devices/system/cpu"))
+    doctor = sys.argv[1] == "doctor"
+    warnings = []
+    summary = [] if doctor else None
+    notice = warnings.append if doctor else warn
+    online, siblings, cache, rows = topology(Path("/sys/devices/system/cpu"), notice=notice)
     if sys.argv[1] == "show":
         print(f"Online logical CPUs: {ranges(online)}")
         print("Socket  Die    Core   Logical CPUs (SMT)   Shared L3 CPUs (CCD hint)")
@@ -201,8 +211,8 @@ def main():
             print("{:<7} {:<6} {:<6} {:<20} {}".format(*row))
         print("Die IDs and shared L3 groups are Linux topology hints. '?' means unknown.", flush=True)
     if not cache:
-        warn("Linux did not report shared L3 cache groups.")
-    validator = validator_cpus(Path("/proc"), os.environ.get("ARBER_VALIDATOR_PID"))
+        notice("Linux did not report shared L3 cache groups.")
+    validator = validator_cpus(Path("/proc"), os.environ.get("ARBER_VALIDATOR_PID"), notice=notice, summary=summary)
     if "--configured" in sys.argv:
         try:
             service = json.load(sys.stdin)["services"]["arber"]
@@ -211,14 +221,19 @@ def main():
                 liquidation = json.loads(Path("node/client-config.json").read_text()).get("liquidation", {})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise ValueError("Cannot read the Compose service or CPU settings.") from None
-        required = placement(service, liquidation, online, siblings, cache, validator)
-        if sys.argv[1] == "check":
+        required = placement(service, liquidation, online, siblings, cache, validator, notice=notice, summary=summary)
+        if sys.argv[1] == "check" or doctor:
+            # First line is always just the taskset mask, even when it is empty.
             print(required)
+        if doctor:
+            print(*summary, *warnings, sep="\n")
+            return 3 if warnings else 0
+    return 0
 
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except (OSError, ValueError) as error:
         sys.exit(f"CPU check failed: {error}")
     except (TypeError, AttributeError):

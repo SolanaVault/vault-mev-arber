@@ -150,23 +150,38 @@ class ValidatorTests(unittest.TestCase):
         response = http.return_value.getresponse.return_value.__enter__.return_value
         response.status = 200
         response.read.return_value = b'{"error":{"code":-32005,"message":"sensitive"}}'
-        errors = " ".join(doctor.rpc_errors())
+        errors = " ".join([*doctor.rpc_errors(), *doctor.websocket_errors()])
         self.assertIn("wait for catch-up", errors)
         self.assertIn("--full-rpc-api", errors)
         self.assertNotIn("sensitive", errors)
         http.side_effect = TimeoutError("sensitive")
-        errors = " ".join(doctor.rpc_errors())
+        errors = " ".join([*doctor.rpc_errors(), *doctor.websocket_errors()])
         self.assertIn("--rpc-port 8899", errors)
         self.assertIn("8900", errors)
         self.assertNotIn("sensitive", errors)
+
+    def test_each_probe_reports_failures_separately(self):
+        output = io.StringIO()
+        with patch.object(doctor, "uses_local_rpc", return_value=True), \
+                patch.object(doctor, "rpc_healthy", return_value=False), \
+                patch.object(doctor, "websocket_ready", return_value=True) as websocket, redirect_stdout(output):
+            self.assertEqual(doctor.main("rpc"), 1)
+            self.assertIn("wait for catch-up", output.getvalue())
+            websocket.assert_not_called()
+            self.assertEqual(doctor.main("websocket"), 0)
+            websocket.assert_called_once()
 
     def test_legacy_config_never_probes_custom_hosts(self):
         custom = b'{"rpc":"http://sensitive","wss":"ws://sensitive"}'
         output = io.StringIO()
         with patch.object(Path, "is_file", return_value=True), patch.object(doctor, "read_file", return_value=custom), \
                 patch.object(doctor, "inspect_process") as inspect, patch.object(doctor, "ipc_errors", return_value=[]), \
-                patch.object(doctor, "rpc_errors") as rpc, redirect_stderr(output), redirect_stdout(output):
-            self.assertEqual(doctor.main(), 0)
+                patch.object(doctor, "rpc_errors") as rpc, patch.object(doctor, "websocket_errors") as ws, \
+                redirect_stderr(output), redirect_stdout(output):
+            self.assertEqual(doctor.main("launch"), 0)
+            self.assertEqual(doctor.main("rpc"), 3)
+            self.assertEqual(doctor.main("websocket"), 3)
         self.assertFalse(inspect.call_args[0][-1])
         rpc.assert_not_called()
+        ws.assert_not_called()
         self.assertNotIn("sensitive", output.getvalue())

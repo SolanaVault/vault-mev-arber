@@ -5,18 +5,44 @@ umask 077
 cd "$(dirname "$0")"
 command_name=${1:-}
 step_number=0
+warnings=0
+errors=0
+status() {
+    local label=$1 color
+    shift
+    if [[ -t 1 && -z ${NO_COLOR+x} && ${TERM:-} != dumb ]]; then
+        case "$label" in
+            OK) color=32 ;;
+            WARNING) color=33 ;;
+            ERROR) color=31 ;;
+        esac
+        printf '\033[%sm%s\033[0m' "$color" "$label"
+    else
+        printf '%s' "$label"
+    fi
+    printf '  %s\n' "$*"
+}
 step() {
     step_number=$((step_number + 1))
     printf '  %02d  %-44s ' "$step_number" "$* ..."
 }
-ok() { printf 'OK  %s\n' "$*"; }
+ok() { status OK "$*"; }
 warning() {
-    printf 'WARNING  %s\n' "$1"
+    warnings=$((warnings + 1))
+    status WARNING "$1"
+    if [[ -n ${2:-} ]]; then printf '      %s\n' "$2"; fi
+}
+error() {
+    errors=$((errors + 1))
+    status ERROR "$1"
     if [[ -n ${2:-} ]]; then printf '      %s\n' "$2"; fi
 }
 fail() {
-    if [[ $command_name == init ]]; then printf 'ERROR  ' >&2; fi
-    printf '%s\n' "$*" >&2
+    if [[ $command_name == init || $command_name == doctor ]]; then
+        error "$*" >&2
+    else
+        printf '%s\n' "$*" >&2
+    fi
     exit 1
 }
 confirm() {
@@ -27,14 +53,18 @@ confirm() {
     read -r answer || return 1
     [[ $answer =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
 }
-if [[ $command_name == init ]]; then
-    printf '\nVault MEV Arber setup\n\n'
+if [[ $command_name == init || $command_name == doctor ]]; then
+    if [[ $command_name == init ]]; then
+        printf '\nVault MEV Arber setup\n\n'
+    else
+        printf '\nVault MEV Arber diagnostics\n\n'
+    fi
     step "Checking operator account"
 fi
 uid=$(id -u)
 gid=$(id -g)
 [[ $uid != 0 ]] || fail "Run ./arber as the validator user without sudo."
-if [[ $command_name == init ]]; then ok "UID $uid, GID $gid"; fi
+if [[ $command_name == init || $command_name == doctor ]]; then ok "UID $uid, GID $gid"; fi
 # Use the operator files in this checkout, regardless of ambient Compose overrides.
 unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
 compose=(docker compose --env-file node/.env -p vault-mev-arber -f node/compose.yaml)
@@ -264,6 +294,10 @@ setup_cpus() {
     if [[ $result != 2 ]]; then exit "$result"; fi
 }
 
+payer_readable() {
+    [[ -f node/keys/payer.json && -s node/keys/payer.json && -r node/keys/payer.json ]]
+}
+
 install_kit() {
     local skip_ipc=false skip_cpu=false assume_yes=false cpu_flag=
     while [[ $# -gt 0 ]]; do
@@ -295,7 +329,7 @@ install_kit() {
         warning "Address missing or invalid" "Set ARBER_ATA_CLEANER_DESTINATION_WALLET in node/.env to your public destination address."
     fi
     step "Checking payer file access"
-    if [[ -f node/keys/payer.json && -s node/keys/payer.json && -r node/keys/payer.json ]]; then
+    if payer_readable; then
         ok "Readable"
     else
         warning "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
@@ -305,14 +339,17 @@ install_kit() {
     printf 'Only run ./arber start when ready for live trading.\n'
 }
 
-check_config() {
-    [[ -f node/.env ]] || fail "Run ./arber init first."
-    "${compose[@]}" config --quiet
-    image=$(sed -n 's/^ARBER_IMAGE=//p' node/.env)
+verify_image() {
+    image=$(sed -n 's/^ARBER_IMAGE=//p' node/.env) || return 1
+    [[ -n $image ]] || return 1
     if [[ -f node/.image-id ]]; then
-        [[ $(docker image inspect --format '{{.Id}}' "$image") == "$(<node/.image-id)" ]] ||
-            fail "The installed image changed. Reinstall the intended release in a fresh checkout."
+        local actual
+        actual=$(docker image inspect --format '{{.Id}}' "$image") || return 1
+        [[ -n $actual && $actual == "$(<node/.image-id)" ]]
     fi
+}
+
+run_config_check() {
     local settings=(--env-file node/.env -e ARBER_APP_CPUS=)
     if [[ -f node/client-config.example.json ]]; then
         [[ -f node/client-config.json ]] || fail "This release needs node/client-config.json."
@@ -320,6 +357,13 @@ check_config() {
     fi
     docker run --rm --platform linux/amd64 --network none --pull never --read-only --cap-drop ALL \
         --user "$uid:$gid" "${settings[@]}" "$image" --check-config
+}
+
+check_config() {
+    [[ -f node/.env ]] || fail "Run ./arber init first."
+    "${compose[@]}" config --quiet
+    verify_image || fail "The installed image changed or is missing. Reinstall the intended release in a fresh checkout."
+    run_config_check
 }
 
 cpu_placement() {
@@ -333,21 +377,20 @@ cpu_placement() {
 
 preflight() {
     [[ $(uname -sm) == 'Linux x86_64' ]] || fail "Run on the Linux AMD64 validator host."
-    local requested validator_status=0
-    # Report validator fixes even if the wallet or Docker settings aren't ready yet.
-    if [[ $1 == doctor ]]; then
-        command -v python3 >/dev/null || fail "Install Python 3 to check the validator."
-        python3 -B arber_validator.py || validator_status=$?
-    fi
+    local requested
     requested=$(cpu_placement check)
     check_config
-    [[ $validator_status == 0 ]] || fail "Resolve the validator errors above and rerun ./arber doctor."
+    probe_mounts "$requested"
+}
+
+probe_mounts() {
+    local requested=$1
     [[ -d /run/arber-ipc/validator && -d /run/arber-ipc/bot ]] ||
         fail "Missing IPC directories. Run ./arber init again as the validator user to set them up."
     # Inspect the actual container mounts without consuming the single control connection.
     # shellcheck disable=SC2016
     "${compose[@]}" run --rm --no-deps --pull never -T --entrypoint /bin/sh arber -ec '
-        fail() { echo "$*" >&2; exit 1; }
+        fail() { echo "$*"; exit 1; }
         test "$(id -u)" != 0 || fail "Refusing root."
         if test -n "$1"; then
             # Linux can silently narrow a taskset mask to the container cgroup.
@@ -374,12 +417,146 @@ preflight() {
     ' arber-probe "$requested"
 }
 
+details() {
+    local line
+    [[ -n $1 ]] || return 0
+    while IFS= read -r line; do printf '      %s\n' "$line"; done <<< "$1"
+}
+
+# Each helper checks one dependency. Exit 3 is advisory and never blocks the probe.
+validator_check() {
+    local result=0 message
+    step "$2"
+    message=$(python3 -B arber_validator.py "$1" 2>&1) || result=$?
+    case "$result" in
+        0) ok "$3" ;;
+        3) warning "Could not confirm all settings" ;;
+        *) error "$4" ;;
+    esac
+    details "$message"
+}
+
+doctor_cpus() {
+    local result=0 report mask
+    step "Checking CPU placement"
+    # Keep Compose diagnostics out of the CPU mask and never display its JSON.
+    report=$("${compose[@]}" config --format json 2>/dev/null |
+        python3 -B arber_cpu.py doctor --configured 2>&1) || result=$?
+    if [[ $result != 0 && $result != 3 ]]; then
+        error "Invalid CPU settings" "Review node/.env with ./arber cpus and rerun ./arber init."
+        details "$report"
+        return
+    fi
+    requested=${report%%$'\n'*}
+    if [[ -n $requested && ! $requested =~ ^[0-9,-]+$ ]]; then
+        error "Cannot read the CPU mask" "Check ./arber cpus and update the helper scripts together."
+        return
+    fi
+    mask=${requested:+CPUs }${requested:-Docker defaults}
+    if [[ $result == 3 ]]; then warning "$mask"; else ok "$mask"; fi
+    if [[ $report == *$'\n'* ]]; then details "${report#*$'\n'}"; fi
+    if [[ $result == 3 ]]; then
+        printf '      Run ./arber cpus for details or ./arber init to review a proposed split.\n'
+    fi
+}
+
+doctor_install() {
+    local output
+    step "Checking installation files"
+    if [[ ! -r node/.env || ! -r node/compose.yaml ]]; then
+        error "Installation incomplete" "Run ./arber init as the validator user and check node/ permissions."
+        return
+    fi
+    ok "Found node/.env and node/compose.yaml"
+
+    step "Checking payer file access"
+    if payer_readable; then
+        ok "Readable by this user"
+    else
+        error "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
+    fi
+
+    step "Checking Docker Engine and Compose"
+    if ! docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+        error "Docker unavailable" "Run docker info as the validator user. Check the daemon and local socket permissions."
+        return
+    elif ! docker compose version >/dev/null 2>&1; then
+        error "Compose unavailable" "Install the Docker Compose v2 plugin and retry."
+        return
+    elif ! "${compose[@]}" config --quiet >/dev/null 2>&1; then
+        error "Compose rejected the deployment" "Check node/.env and node/compose.yaml with ./arber check."
+        return
+    fi
+    ok "Deployment files accepted"
+    doctor_cpus
+
+    step "Checking installed image"
+    if ! verify_image 2>/dev/null; then
+        error "Image missing or changed" "Check docker image ls. Reinstall the intended release in a fresh checkout."
+        return
+    fi
+    if [[ -f node/.image-id ]]; then
+        ok "Matches the installed image ID"
+    else
+        warning "No saved image ID" "Verify the image or reinstall the intended release in a fresh checkout."
+    fi
+    step "Validating Arber settings offline"
+    if output=$(run_config_check 2>/dev/null); then
+        if [[ $output =~ Live\ trading\ settings,\ max_pools=([0-9]+) ]]; then
+            ok "Live trading on start, max_pools=${BASH_REMATCH[1]}"
+        else
+            ok "Configuration accepted"
+        fi
+    elif [[ -f node/client-config.example.json ]]; then
+        error "Configuration rejected" "Review node/client-config.json and run ./arber check for details."
+    else
+        error "Configuration rejected" "Check ARBER_ATA_CLEANER_DESTINATION_WALLET and ARBER_MAX_POOLS in node/.env. Run ./arber check for details."
+    fi
+}
+
+doctor() {
+    local requested="" output
+    step "Checking validator host"
+    if [[ $(uname -sm) != 'Linux x86_64' ]]; then
+        error "Unsupported host" "Run ./arber doctor on the Linux AMD64 validator host."
+    elif ! command -v python3 >/dev/null || [[ ! -r arber_validator.py || ! -r arber_cpu.py ]]; then
+        error "Missing diagnostic tools" "Install Python 3.8+ and run ./arber doctor from a complete checkout."
+    else
+        ok "Linux AMD64"
+        # Give validator fixes even if the wallet, image or Docker is not ready yet.
+        validator_check launch "Checking validator launch and config" "Launch settings match" "Cannot inspect validator"
+        validator_check ipc "Checking validator sockets" "Control and account sockets ready" "Socket access failed"
+        validator_check rpc "Checking local RPC health" "127.0.0.1:8899 returned ok" "No healthy RPC response"
+        validator_check websocket "Checking WebSocket handshake" "127.0.0.1:8900 accepted the connection" "Handshake failed"
+        doctor_install
+        if (( errors == 0 )); then
+            step "Testing container access and taskset"
+            if output=$(probe_mounts "$requested" 2>/dev/null); then
+                ok "Mounts, payer and socket paths checked"
+            else
+                error "Container check failed" "${output:-Check Docker access, CPU limits, data permissions and IPC mounts.}"
+            fi
+        else
+            printf '\n      Container test skipped until the errors above are fixed.\n'
+        fi
+    fi
+    printf '\nChecks passed %d    Warnings %d    Errors %d\n' "$((step_number - errors - warnings))" "$warnings" "$errors"
+    if (( errors )); then
+        status ERROR "Fix the errors above and rerun ./arber doctor before starting."
+        return 1
+    elif (( warnings )); then
+        status WARNING "Review the warnings above before starting. No services started."
+    else
+        ok "All checks passed. No services started."
+    fi
+}
+
 case "${1:-}" in
     init) shift; install_kit "$@" ;;
     cpus) cpu_placement show ;;
     check) check_config ;;
-    doctor) preflight doctor ;;
-    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; preflight start; "${compose[@]}" up -d --pull never ;;
+    doctor) doctor ;;
+    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; preflight; "${compose[@]}" up -d --pull never ;;
     stop) "${compose[@]}" stop ;;
     status) "${compose[@]}" ps -a ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;

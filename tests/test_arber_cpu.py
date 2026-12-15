@@ -1,9 +1,11 @@
 """CPU planning tests for the Docker operator helper. No running validator needed."""
 import io
+import json
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import arber_cpu as cpu
 
@@ -59,6 +61,30 @@ class CpuTests(unittest.TestCase):
                           ARBER_PIN_UPDATE_THREAD="2")
         self.assertEqual(mask, "0-2,4-5")
         self.assertNotIn("Warning:", self.log.getvalue())
+
+    def test_doctor_only_adds_explanations_to_the_doctor_mask(self):
+        online = set(range(6))
+        data = online, {i: {i} for i in online}, {i: "0-5" for i in online}, []
+        service = {"cpuset": "1-5", "environment": {
+            "ARBER_APP_CPUS": "1-2", "ARBER_QUOTE_CPUS": "3-4", "ARBER_PIN_UPDATE_THREAD": "5",
+            "UNRELATED": "sensitive",
+        }}
+        config = json.dumps({"services": {"arber": service}})
+        for mode, validator, expected in (("check", {1}, 0), ("doctor", {0}, 0), ("doctor", {1}, 3)):
+            output = io.StringIO()
+            with patch("sys.platform", "linux"), patch("sys.argv", ["arber_cpu.py", mode, "--configured"]), \
+                    patch("sys.stdin", io.StringIO(config)), patch.object(cpu, "topology", return_value=data), \
+                    patch.object(cpu, "validator_cpus", return_value=validator), patch.object(Path, "is_file", return_value=False), \
+                    redirect_stdout(output):
+                self.assertEqual(cpu.main(), expected)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(lines[0], "1-5")
+            self.assertNotIn("sensitive", output.getvalue())
+            if mode == "doctor":
+                self.assertIn("Quote workers 3-4", lines[1])
+                self.assertEqual("share logical CPUs" in output.getvalue(), expected == 3)
+            else:
+                self.assertEqual(len(lines), 1)
 
     def test_worker_mask_limit_and_liquidation_pins(self):
         with self.assertRaisesRegex(ValueError, "0-1023"):
