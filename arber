@@ -38,7 +38,7 @@ error() {
     if [[ -n ${2:-} ]]; then printf '      %s\n' "$2"; fi
 }
 fail() {
-    if [[ $command_name == init || $command_name == doctor ]]; then
+    if [[ $command_name == init || $command_name == doctor || $command_name == status ]]; then
         error "$*" >&2
     else
         printf '%s\n' "$*" >&2
@@ -67,7 +67,8 @@ gid=$(id -g)
 if [[ $command_name == init || $command_name == doctor ]]; then ok "UID $uid, GID $gid"; fi
 # Use the operator files in this checkout, regardless of ambient Compose overrides.
 unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
-compose=(docker compose --env-file node/.env -p vault-mev-arber -f node/compose.yaml)
+project=vault-mev-arber
+compose=(docker compose --env-file node/.env -p "$project" -f node/compose.yaml)
 
 fetch() {
     curl -q -fsL --proto '=https' --proto-redir '=https' --retry 2 "$@"
@@ -514,6 +515,10 @@ doctor_install() {
     fi
 }
 
+check_totals() {
+    printf '\nChecks passed %d    Warnings %d    Errors %d\n' "$((step_number - errors - warnings))" "$warnings" "$errors"
+}
+
 doctor() {
     local requested="" output
     step "Checking validator host"
@@ -540,7 +545,7 @@ doctor() {
             printf '\n      Container test skipped until the errors above are fixed.\n'
         fi
     fi
-    printf '\nChecks passed %d    Warnings %d    Errors %d\n' "$((step_number - errors - warnings))" "$warnings" "$errors"
+    check_totals
     if (( errors )); then
         status ERROR "Fix the errors above and rerun ./arber doctor before starting."
         return 1
@@ -551,6 +556,42 @@ doctor() {
     fi
 }
 
+runtime_status() {
+    local report level label message hint
+    printf '\nVault MEV Arber status\n\n'
+    if [[ ! -f node/.env || ! -f node/compose.yaml ]]; then
+        step "Checking installation"
+        error "No installation found" "Run ./arber init or switch to the checkout used to start Arber."
+    elif ! command -v python3 >/dev/null || [[ ! -r arber_status.py ]]; then
+        step "Checking status tools"
+        error "Missing status tools" "Install Python 3.8+ and use a complete checkout."
+    elif ! report=$(python3 -B arber_status.py "$project") || [[ -z $report ]]; then
+        step "Reading runtime status"
+        error "Status unavailable" "Check Docker access and run ./arber doctor."
+    else
+        # The helper returns one tab-separated row per check. Only this CLI adds color.
+        while IFS=$'\t' read -r level label message hint; do
+            step "$label"
+            case "$level" in
+                OK) ok "$message" ;;
+                WARNING) warning "$message" ;;
+                ERROR) error "$message" ;;
+                *) fail "Cannot read status. Update the operator scripts together." ;;
+            esac
+            details "$hint"
+        done <<< "$report"
+    fi
+    check_totals
+    if (( errors )); then
+        status ERROR "Arber needs attention. Follow the steps above."
+        return 1
+    elif (( warnings )); then
+        status WARNING "Review the warnings above."
+    else
+        ok "Arber is running and ready."
+    fi
+}
+
 case "${1:-}" in
     init) shift; install_kit "$@" ;;
     cpus) cpu_placement show ;;
@@ -558,7 +599,7 @@ case "${1:-}" in
     doctor) doctor ;;
     start) [[ $# == 1 ]] || fail "Usage: ./arber start"; preflight; "${compose[@]}" up -d --pull never ;;
     stop) "${compose[@]}" stop ;;
-    status) "${compose[@]}" ps -a ;;
+    status) runtime_status ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
     *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
 esac

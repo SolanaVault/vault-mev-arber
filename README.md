@@ -41,9 +41,9 @@ Each step reports **OK**, **WARNING** or **ERROR**. A warning includes a next
 step and lets setup continue. An error stops setup. Run as the validator user
 and review the two prompts. Pressing Enter declines a change.
 
-In a terminal, `init` and `doctor` show **OK** in green, **WARNING** in yellow
+In a terminal, `init`, `doctor` and `status` show **OK** in green, **WARNING** in yellow
 and **ERROR** in red. Redirected output stays plain. Use `NO_COLOR=1 ./arber doctor`
-or `NO_COLOR=1 ./arber init` to disable color in a terminal.
+or set `NO_COLOR=1` for any of the three commands to disable color in a terminal.
 
 1. If needed, approve using sudo to install `/etc/tmpfiles.d/arber-ipc.conf`
    and create the socket directories under `/run/arber-ipc`. Systemd recreates
@@ -305,6 +305,30 @@ The service uses host networking. Keep REST on `127.0.0.1:8787` and metrics on
 A 503 can indicate a stale stream, stale executing Clock or a validation mirror
 that is still syncing. Check the logs and validator version. Restart Arber after
 every validator restart using `./arber stop` and `./arber start`.
+
+### Read the running status
+
+Run `./arber status` from the checkout you used to start the bot. It reads
+Docker and the local HTTP endpoints. It never starts or restarts a container,
+reads a payer key or opens the validator's control socket.
+
+| What to look for | How to interpret it |
+| --- | --- |
+| Container and image | Check uptime, restart count, Docker CPU set and whether the image ID matches this installation. A stopped container shows its exit state. |
+| Docker health | Docker samples readiness periodically. Its result can trail the current readiness check. |
+| Arber slot and Clock | `/healthz` reports the latest applied slot and its Clock. A difference of more than 10 seconds from host time needs review. |
+| Stream readiness | `/readyz` checks the recent validator stream and Clock, plus validation sync when enabled. A running process can still be waiting for this data. |
+| Process usage and pools | CPU is measured in cores and RSS is resident memory. Pool updates count changes since the process started. The last replay lag sample measures validator replay, separately from Clock age. |
+| Vault MEV activity | Submission results and successful results are cumulative since process start. They can include retries. They do not measure unique profitable trades. |
+
+During startup, wait for the first updates and check again. If readiness stays
+red, look at `./arber logs`. Missing metrics on `127.0.0.1:9464` produce a warning
+and leave the health checks available. A stopped instance never displays
+another process's local metrics.
+
+Errors return exit code 1. Warnings alone return 0, including during startup
+or after a clean stop. For a strict readiness check use `/readyz` as shown above.
+Use `./arber doctor` for installation checks before starting.
 
 ## Verify, upgrade or roll back
 

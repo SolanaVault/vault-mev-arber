@@ -31,7 +31,7 @@ class InstallTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py"):
+        for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py", "arber_status.py"):
             shutil.copy(Path(__file__).resolve().parents[1] / name, self.root)
         self.checksum = hashlib.sha256(b"archive").hexdigest() + "  arber.tar"
         self.stub("id", "echo 1000")
@@ -389,6 +389,39 @@ class InstallTests(unittest.TestCase):
             self.cli("doctor", **settings, **override)
             self.assertIn("WARNING", self.output)
             self.assertNotIn("\033[", self.output)
+
+    def test_status_checks_install_and_reports_stopped_without_probing(self):
+        self.assertNotIn("docker ", self.cli("status", ok=False))
+        self.assertIn("./arber init", self.output)
+        self.cli("init", "--skip-ipc", "--skip-cpu")
+        (self.root / "calls").write_text("")
+        self.stub("docker", r"""
+            case "$1 $2" in
+                "container ls") printf '%064d\n' 1 ;;
+                "container inspect") echo '{"state":"exited","exit":0,"oom":false,"oneoff":"False","version":"1.2.3","image":"original"}' ;;
+                *) exit 99 ;;
+            esac
+        """)
+        calls = self.cli("status")
+        self.assertIn("01  Arber container", self.output)
+        self.assertIn("WARNING  Stopped", self.output)
+        self.assertIn("OK  v1.2.3 matches", self.output)
+        self.assertIn("Checks passed 1    Warnings 1    Errors 0", self.output)
+        self.assertNotIn("docker run", calls)
+        self.assertNotIn("docker compose", calls)
+        self.cli("status", terminal=True)
+        self.assertIn("\033[33mWARNING\033[0m", self.output)
+        self.assertIn("\033[32mOK\033[0m", self.output)
+        self.cli("status", terminal=True, NO_COLOR="1")
+        self.assertNotIn("\033[", self.output)
+
+    def test_status_docker_error_is_actionable(self):
+        self.cli("init", "--skip-ipc", "--skip-cpu")
+        self.stub("docker", 'echo "sensitive" >&2; exit 1')
+        self.cli("status", terminal=True, ok=False)
+        self.assertIn("\033[31mERROR\033[0m", self.output)
+        self.assertIn("docker info", self.output)
+        self.assertNotIn("sensitive", self.output)
 
     def test_existing_file_based_release(self):
         self.cli("init", "--local", "arber:0.3.9", LEGACY="yes")
