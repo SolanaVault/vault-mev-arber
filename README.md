@@ -330,7 +330,60 @@ Errors return exit code 1. Warnings alone return 0, including during startup
 or after a clean stop. For a strict readiness check use `/readyz` as shown above.
 Use `./arber doctor` for installation checks before starting.
 
-## Verify, upgrade or roll back
+## Upgrade to the latest image
+
+From the existing installation, run the following as the validator user.
+If your checkout predates the upgrade command, switch to `main` and run
+`git pull --ff-only` first.
+
+```sh
+./arber upgrade
+./arber status
+```
+
+**A running bot restarts and resumes live trading automatically.** The restart
+applies any saved settings you have edited since the last start. To review
+the new version before trading, run `./arber stop` first. A stopped bot stays
+stopped. Run `./arber doctor` before your next `./arber start`.
+
+The command resolves the latest GitHub release once and skips the download
+and restart if your version is current or newer. It checks the archive's
+SHA-256, verifies the Linux AMD64 image and tests your settings offline.
+This uses the release archive even if you originally installed by registry digest.
+
+Only `ARBER_IMAGE` in `node/.env` and the ID in `node/.image-id` change. The
+command keeps your Compose file, CPU placement, wallet settings, pool limit,
+keys, IPC paths and data mounts. It does not rerun CPU selection or change
+the validator. A stopped container can still show the previous version in
+`./arber status` until the next start.
+
+### Recovery
+
+Keep the previous Docker image. The command saves both original files in
+the owner-only `node/.before-upgrade-…/` directory printed during the upgrade.
+Treat this backup as sensitive. For a running bot, Compose waits up to 180
+seconds for readiness. If the restart fails, the command restores the files,
+tries to bring the previous image back up and reports an error. Check
+`./arber status` and `./arber logs` before retrying.
+
+For manual rollback, stop the bot and confirm it is stopped. Restore both
+`.env` and `.image-id` from the same backup into `node/`, then run
+`./arber check` and `./arber doctor`. Keep the current data directory. Image
+rollback cannot undo trades or changes to budgets and recovery journals.
+Use `./arber start` only when ready to resume.
+
+### Older installations with client-config.json
+
+These settings need manual review because newer images manage configuration
+internally. The upgrade command leaves this installation alone. Back up
+`node/` securely, prepare a separate checkout with `./arber init`, and review
+the new defaults. Transfer the cleanup destination, pool limit and CPU settings
+to the new `.env`. Stop the old instance before moving keys or reusing the latest
+data directory, including budgets and recovery journals. Keep the new image
+reference and run the checks before starting. Never run two instances against
+the same validator or payer.
+
+## Verify an offline or registry installation
 
 For offline installation, download `arber.tar` and `arber.tar.sha256` from the same
 [release](https://github.com/SolanaVault/vault-mev-arber/releases). Check
@@ -348,10 +401,5 @@ cosign verify \
   "$(sed -n 's/^ARBER_IMAGE=//p' node/.env)"
 ```
 
-To upgrade, prepare a separate checkout with the desired version. Stop the old
-instance and back up the entire `node/` directory securely. Review the new defaults,
-transfer the destination and pool limit into the new `.env`, migrate keys and CPU
-settings, and preserve the data directory including budgets
-and recovery journals. Keep the new image reference. Run the checks before starting.
-Retain the previous kit and digest for rollback. Never run two instances against the
-same validator or payer.
+After an archive upgrade, use the release checksum and `./arber check` to verify
+the installed image.

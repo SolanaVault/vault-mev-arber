@@ -12,6 +12,7 @@ from pathlib import Path
 # Request just the fields used below. In particular, omit environment variables,
 # commands, Docker health logs and the container's error text.
 INSPECT = """{
+  "id": {{json .Id}},
   "state": {{json .State.Status}}, "exit": {{.State.ExitCode}}, "oom": {{.State.OOMKilled}},
   "started": {{json .State.StartedAt}}, "restarts": {{.RestartCount}},
   "health": {{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}},
@@ -25,9 +26,9 @@ WAIT = "Allow startup to finish, then rerun ./arber status."
 START = "Run ./arber doctor before starting. Use ./arber start only when ready for live trading."
 
 
-def docker(*args):
+def docker(*args, timeout=8):
     return subprocess.run(["docker", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          stdin=subprocess.DEVNULL, check=True, text=True, timeout=8).stdout.strip()
+                          stdin=subprocess.DEVNULL, check=True, text=True, timeout=timeout).stdout.strip()
 
 
 def containers(project):
@@ -71,6 +72,9 @@ def image_row(container, node):
     except OSError:
         return "WARNING", "Installed image", label, "Cannot verify node/.image-id. Check the release before restarting."
     if recorded != container["image"]:
+        if container.get("state") in ("created", "exited"):
+            return "WARNING", "Last container image", f"{label} differs from the installed image", \
+                "This can happen after an upgrade. Run ./arber check before the next ./arber start."
         return "ERROR", "Installed image", f"{label} differs from node/.image-id", \
             "Check the active checkout and the upgrade instructions. Do not start a second bot."
     return "OK", "Installed image", f"{label} matches this installation"

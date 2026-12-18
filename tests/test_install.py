@@ -31,7 +31,8 @@ class InstallTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py", "arber_status.py"):
+        for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py", "arber_status.py",
+                     "arber_upgrade.py"):
             shutil.copy(Path(__file__).resolve().parents[1] / name, self.root)
         self.checksum = hashlib.sha256(b"archive").hexdigest() + "  arber.tar"
         self.stub("id", "echo 1000")
@@ -138,6 +139,160 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(calls.count("--check-config"), 1)
         self.assertNotIn("sudo ", calls)
         self.cli("init", "v1.2.3", ok=False)
+
+    def upgrade_fixture(self, ref="arber:1.2.2"):
+        self.node = self.root / "node"
+        self.node.mkdir()
+        self.old = ref.encode()
+        self.old_id = b"sha256:" + b"a" * 64 + b"\n"
+        self.new_id = b"sha256:" + b"b" * 64 + b"\n"
+        self.env = (b"# Keep settings\r\nARBER_IMAGE=" + self.old +
+                    b"\r\nARBER_MAX_POOLS=1200\r\nARBER_ATA_CLEANER_DESTINATION_WALLET=sensitive\r\n"
+                    b"ARBER_DATA_DIR=/srv/arber\r\nARBER_ALLOWED_CPUS=1-7\r\nARBER_APP_CPUS=1-3\r\n"
+                    b"ARBER_PIN_UPDATE_THREAD=4\r\nARBER_QUOTE_CPUS=5-7\r\nARBER_RAYON_THREADS=3")
+        (self.node / ".env").write_bytes(self.env)
+        (self.node / ".image-id").write_bytes(self.old_id)
+        for name in ("compose.yaml", "keys/payer.json", "data/journal", "arber-ipc.conf"):
+            path = self.node / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"fixture")
+        self.stub("docker", r"""
+            old=sha256:$(printf 'a%.0s' {1..64})
+            new=sha256:$(printf 'b%.0s' {1..64})
+            ref=$(sed -n 's/^ARBER_IMAGE=//p' node/.env | tr -d '\r')
+            case "$1 $2" in
+                "info "*|"compose version") ;;
+                "image load") echo "Loaded image: arber:1.2.3" ;;
+                "image inspect")
+                    case "$4" in
+                        *Labels*) if [[ $5 == arber:1.2.3 ]]; then echo 1.2.3; else echo "${VERSION:-1.2.2}"; fi ;;
+                        *Architecture*) echo linux/amd64 ;;
+                        *Id*) if [[ $5 == arber:1.2.3 ]]; then echo "$new"; else echo "$old"; fi ;;
+                    esac ;;
+                "run "*)
+                    if [[ ${!#} == --check-config ]]; then
+                        echo "sensitive" >&2
+                        if [[ -n ${EDIT_CFG:-} ]]; then printf '\nUSER_EDIT=1\n' >> node/.env; fi
+                        [[ -z ${BAD_CONFIG:-} ]] || exit 1
+                    else
+                        echo "Arber 1.2.3"
+                    fi ;;
+                "container ls") if [[ -n ${STATE:-} ]]; then echo "${old#*:}"; fi ;;
+                "container inspect")
+                    id=$old
+                    if [[ -f live ]]; then id=$(cat live); fi
+                    printf '{"id":"c","oneoff":"False","directory":"%s","state":"%s","started":"time","cpus":"%s","image":"%s","health":"healthy"}\n' \
+                        "${DIRECTORY:-$PWD/node}" "$STATE" "${MASK:-1-7}" "$id" ;;
+                "compose up") echo --wait-timeout ;;
+                "compose --env-file")
+                    if [[ $* == *" config --format json" ]]; then
+                        mask=1-7
+                        if [[ -n ${DRIFT:-} && $ref == arber:1.2.3 ]]; then mask=0; fi
+                        printf '{"services":{"arber":{"image":"%s","environment":{"ARBER_IMAGE":"%s"},"cpuset":"%s"}}}\n' "$ref" "$ref" "$mask"
+                    elif [[ $* == *" up -d "*"--wait"* ]]; then
+                        cp node/.image-id live
+                        if [[ $ref == arber:1.2.3 && -n ${UNHEALTHY:-} ]]; then exit 1; fi
+                        [[ -z ${ROLLBACK_FAIL:-} ]] || exit 2
+                    else exit 72; fi ;;
+                *) exit 73 ;;
+            esac
+        """)
+
+    def test_upgrade_preserves_installation_and_stays_stopped(self):
+        self.upgrade_fixture()
+        existing = {p: p.stat().st_ino for p in self.node.rglob("*") if not p.name.startswith(".")}
+        calls = self.cli("upgrade", STATE="exited")
+        steps = re.findall(r"^  (\d+)  .+? \.\.\. +OK", self.output, re.M)
+        self.assertEqual(list(map(int, steps)), list(range(1, 15)))
+        self.assertIn("will stay stopped", self.output)
+        self.assertNotIn("sensitive", self.output)
+        self.assertIn("--check-config", calls)
+        for command in (" up -d", "docker create", "docker cp", "sudo ", "docker pull"):
+            self.assertNotIn(command, calls)
+        self.assertEqual((self.node / ".env").read_bytes(), self.env.replace(self.old, b"arber:1.2.3"))
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.new_id)
+        backup, = self.node.glob(".before-upgrade-*")
+        self.assertEqual(backup.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((backup / ".env").read_bytes(), self.env)
+        self.assertEqual((backup / ".image-id").read_bytes(), self.old_id)
+        for path, inode in existing.items():
+            self.assertEqual(path.stat().st_ino, inode)
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), b"fixture")
+        calls = self.cli("upgrade", STATE="running")
+        self.assertIn("Already on v1.2.3", self.output)
+        self.assertEqual(calls.count("docker image load"), 1)
+        self.assertNotIn(" up -d", calls)
+
+    def test_upgrade_running_registry_installation(self):
+        self.upgrade_fixture("ghcr.io/solanavault/vault-mev-arber@sha256:" + "c" * 64)
+        calls = self.cli("upgrade", STATE="running", terminal=True)
+        self.assertIn("\033[32mOK\033[0m  Running and healthy", self.output)
+        self.assertEqual((self.root / "live").read_bytes(), self.new_id)
+        self.assertEqual(calls.count(" up -d"), 1)
+        self.assertIn("--pull never --wait --wait-timeout 180 arber", calls)
+
+    def test_upgrade_refuses_downgrade_and_legacy_settings(self):
+        self.upgrade_fixture("arber:1.2.10")
+        calls = self.cli("upgrade", VERSION="1.2.10", terminal=True)
+        self.assertIn("\033[33mWARNING\033[0m", self.output)
+        self.assertNotIn("docker image load", calls)
+        (self.node / "client-config.json").touch()
+        self.cli("upgrade", ok=False)
+        self.assertIn("manual migration", self.output)
+
+    def test_upgrade_preflight_and_compose_failures_leave_previous_installation(self):
+        self.upgrade_fixture()
+        for options in (dict(BAD_CONFIG="1"), dict(STATE="paused"), dict(STATE="running", DIRECTORY="/elsewhere"),
+                        dict(STATE="running", MASK="0-3"),
+                        dict(DRIFT="1", STATE="running"), dict(CHECKSUM="0" * 64 + "  arber.tar")):
+            with self.subTest(options=options):
+                calls = self.cli("upgrade", ok=False, **options)
+                self.assertIn("ERROR", self.output)
+                self.assertNotIn("sensitive", self.output)
+                self.assertNotIn(" up -d", calls)
+                self.assertEqual((self.node / ".env").read_bytes(), self.env)
+                self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
+        (self.node / ".image-id").write_bytes(self.new_id)
+        self.cli("upgrade", ok=False)
+        self.assertIn("Restore the image", self.output)
+
+    def test_upgrade_rejects_ambiguous_or_linked_settings(self):
+        self.upgrade_fixture()
+        env = self.node / ".env"
+        data = self.env + b"\nexport ARBER_IMAGE=another\n"
+        env.write_bytes(data)
+        calls = self.cli("upgrade", ok=False)
+        self.assertIn("exactly one", self.output)
+        self.assertNotIn("--check-config", calls)
+        self.assertEqual(env.read_bytes(), data)
+        env.rename(self.node / "settings")
+        env.symlink_to("settings")
+        self.cli("upgrade", ok=False)
+        self.assertIn("regular file", self.output)
+        self.assertTrue(env.is_symlink())
+        self.assertEqual(env.read_bytes(), data)
+
+    def test_upgrade_preserves_concurrent_edits(self):
+        self.upgrade_fixture()
+        calls = self.cli("upgrade", ok=False, STATE="running", EDIT_CFG="1")
+        self.assertIn("Installation changed", self.output)
+        self.assertEqual((self.node / ".env").read_bytes(), self.env + b"\nUSER_EDIT=1\n")
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
+        self.assertNotIn(" up -d", calls)
+
+    def test_upgrade_rolls_back_running_bot_and_exits_nonzero(self):
+        self.upgrade_fixture()
+        calls = self.cli("upgrade", ok=False, STATE="running", UNHEALTHY="1", terminal=True)
+        self.assertIn("\033[31mERROR\033[0m", self.output)
+        self.assertIn("Previous image running and healthy", self.output)
+        self.assertEqual(calls.count(" up -d"), 2)
+        self.assertEqual((self.node / ".env").read_bytes(), self.env)
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
+        self.assertEqual((self.root / "live").read_bytes(), self.old_id)
+        self.cli("upgrade", ok=False, STATE="running", UNHEALTHY="1", ROLLBACK_FAIL="1")
+        self.assertIn("Rollback incomplete", self.output)
+        self.assertNotIn("Upgrade complete", self.output)
 
     def linux_host(self):
         # Redirect only the test copy's system paths into the temporary checkout.

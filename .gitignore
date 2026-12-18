@@ -6,6 +6,7 @@
 !/arber_cpu.py
 !/arber_setup.py
 !/arber_status.py
+!/arber_upgrade.py
 !/arber_validator.py
 !/tests/
 !/tests/test_arber_cpu.py

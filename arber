@@ -38,7 +38,7 @@ error() {
     if [[ -n ${2:-} ]]; then printf '      %s\n' "$2"; fi
 }
 fail() {
-    if [[ $command_name == init || $command_name == doctor || $command_name == status ]]; then
+    if [[ $command_name == init || $command_name == doctor || $command_name == status || $command_name == upgrade ]]; then
         error "$*" >&2
     else
         printf '%s\n' "$*" >&2
@@ -53,9 +53,11 @@ confirm() {
     read -r answer || return 1
     [[ $answer =~ ^([Yy]|[Yy][Ee][Ss])$ ]]
 }
-if [[ $command_name == init || $command_name == doctor ]]; then
+if [[ $command_name == init || $command_name == doctor || $command_name == upgrade ]]; then
     if [[ $command_name == init ]]; then
         printf '\nVault MEV Arber setup\n\n'
+    elif [[ $command_name == upgrade ]]; then
+        printf '\nVault MEV Arber upgrade\n\n'
     else
         printf '\nVault MEV Arber diagnostics\n\n'
     fi
@@ -64,38 +66,51 @@ fi
 uid=$(id -u)
 gid=$(id -g)
 [[ $uid != 0 ]] || fail "Run ./arber as the validator user without sudo."
-if [[ $command_name == init || $command_name == doctor ]]; then ok "UID $uid, GID $gid"; fi
+if (( step_number )); then ok "UID $uid, GID $gid"; fi
 # Use the operator files in this checkout, regardless of ambient Compose overrides.
 unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
 project=vault-mev-arber
 compose=(docker compose --env-file node/.env -p "$project" -f node/compose.yaml)
 
+# Serialize changes to an installation on Linux. Keep stop available during downloads.
+lock_installation() {
+    if [[ -d node ]] && command -v flock >/dev/null; then
+        exec 9<node
+        flock -n 9 || fail "Another operation is using node/. Wait for it to finish and retry."
+    fi
+}
+
 fetch() {
     curl -q -fsL --proto '=https' --proto-redir '=https' --retry 2 "$@"
 }
 
-release_image() {
-    local releases=https://github.com/SolanaVault/vault-mev-arber/releases
-    local registry=false tag latest url expected actual loaded
-    if [[ ${1:-} == --registry ]]; then
-        registry=true
-        shift
-    fi
+releases=https://github.com/SolanaVault/vault-mev-arber/releases
+resolve_release() {
+    local latest
     step "Checking GitHub release"
     [[ $# -le 1 ]] || fail "Use ./arber init or ./arber init vX.Y.Z."
-    command -v curl >/dev/null || fail "Install curl and rerun ./arber init."
+    command -v curl >/dev/null || fail "Install curl and rerun ./arber $command_name."
     if [[ $# == 1 ]]; then
         tag=$1
     else
         # Resolve once so a new release cannot mix assets from two versions.
         latest=$(fetch --max-time 60 -o /dev/null -w '%{url_effective}' "$releases/latest") ||
-            fail "Cannot resolve the latest release. Check access to $releases/latest or use --local."
+            fail "Cannot resolve the latest release. Check access to $releases/latest and retry."
         tag=${latest##*/}
         [[ $latest == "$releases/tag/$tag" ]] || fail "Unexpected redirect. Verify $releases before retrying."
     fi
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected vX.Y.Z."
     ok "$tag"
     url="$releases/download/$tag"
+}
+
+release_image() {
+    local registry=false tag url
+    if [[ ${1:-} == --registry ]]; then
+        registry=true
+        shift
+    fi
+    resolve_release "$@"
     if [[ $registry == true ]]; then
         step "Checking registry digest"
         image=$(fetch --max-time 60 "$url/image.txt") ||
@@ -110,13 +125,18 @@ release_image() {
         return
     fi
 
+    load_archive
+}
+
+load_archive() {
+    local expected actual loaded
     step "Downloading Docker archive"
-    command -v sha256sum >/dev/null || fail "Install coreutils for sha256sum and rerun ./arber init."
+    command -v sha256sum >/dev/null || fail "Install coreutils for sha256sum and rerun ./arber $command_name."
     expected=$(fetch --max-time 60 "$url/arber.tar.sha256") ||
         fail "Cannot fetch the checksum. Verify $releases/tag/$tag and check GitHub access."
     [[ $expected =~ ^[0-9a-f]{64}\ \ arber\.tar$ ]] || fail "Invalid checksum file. Verify the release before retrying."
     fetch --max-time 1800 -o "$scratch/arber.tar" "$url/arber.tar" ||
-        fail "Check network access and free disk space, then retry ./arber init $tag."
+        fail "Check network access and free disk space, then retry ./arber $command_name."
     ok "arber.tar"
     step "Verifying archive checksum"
     actual=$(cd "$scratch" && sha256sum arber.tar) || fail "Check the download directory and retry."
@@ -204,8 +224,7 @@ cleanup_install() {
     rm -rf -- "$scratch"
 }
 
-install_image() {
-    local identity version
+prepare_download() {
     step "Checking Docker Engine and Compose"
     command -v docker >/dev/null || fail "Install Docker Engine and Compose v2 on the validator host, then retry."
     docker info --format '{{.ServerVersion}}' >/dev/null 2>&1 ||
@@ -215,6 +234,26 @@ install_image() {
     scratch=$(mktemp -d ./.arber-init.XXXXXXXX) || fail "Check write access and disk space in this checkout."
     container=
     trap cleanup_install EXIT
+}
+
+check_platform() {
+    local identity version
+    step "Checking image platform and version"
+    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null) == linux/amd64 ]] ||
+        fail "Load the verified Linux AMD64 archive and check the image tag with docker image ls."
+    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$image" --version 2>/dev/null) ||
+        fail "The image could not start. Check Linux AMD64 support and docker info."
+    read -r _ version _ <<< "$identity"
+    [[ -z ${1:-} || $version == "$1" ]] || fail "The binary version differs from the release. Verify the archive."
+    if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        ok "v$version (linux/amd64)"
+    else
+        ok "linux/amd64"
+    fi
+}
+
+install_image() {
+    prepare_download
     if [[ ${1:-} == --local ]]; then
         [[ $# == 2 && $2 =~ ^arber:(sha-[0-9a-f]{12}|[0-9]+\.[0-9]+\.[0-9]+)$ ]] ||
             fail "Expected --local arber:<version> from a verified archive."
@@ -222,17 +261,7 @@ install_image() {
     else
         release_image "$@"
     fi
-    step "Checking image platform and version"
-    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null) == linux/amd64 ]] ||
-        fail "Load the verified Linux AMD64 archive and check the image tag with docker image ls."
-    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$image" --version 2>/dev/null) ||
-        fail "The image could not start. Check Linux AMD64 support and docker info."
-    read -r _ version _ <<< "$identity"
-    if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        ok "v$version (linux/amd64)"
-    else
-        ok "linux/amd64"
-    fi
+    check_platform
     step "Preparing operator files"
     stage=$scratch/node
     mkdir "$stage" || fail "Check write access and disk space in this checkout."
@@ -342,12 +371,55 @@ install_kit() {
 
 verify_image() {
     image=$(sed -n 's/^ARBER_IMAGE=//p' node/.env) || return 1
+    image=${image%$'\r'}
     [[ -n $image ]] || return 1
     if [[ -f node/.image-id ]]; then
         local actual
         actual=$(docker image inspect --format '{{.Id}}' "$image") || return 1
         [[ -n $actual && $actual == "$(<node/.image-id)" ]]
     fi
+}
+
+upgrade_image() {
+    local file old_ref old_id current tag url
+    [[ $# == 0 ]] || fail "Usage: ./arber upgrade"
+    prepare_download
+    step "Checking installed release"
+    [[ -d node && ! -L node ]] || fail "Run ./arber upgrade from the existing installation or ./arber init for a new one."
+    for file in node/.env node/.image-id node/compose.yaml; do
+        [[ -f $file && ! -L $file ]] || fail "Restore $file as a regular file from this installation before upgrading."
+    done
+    [[ ! -e node/client-config.example.json && ! -e node/client-config.json ]] ||
+        fail "Legacy JSON settings require manual migration. Follow the upgrade instructions in README.md."
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null ||
+        fail "Install Python 3.8 or newer and retry."
+    [[ -r arber_upgrade.py && -r arber_setup.py && -r arber_cpu.py && -r arber_status.py ]] ||
+        fail "Restore the helper scripts in this checkout with git pull --ff-only on main."
+    verify_image 2>/dev/null || fail "Restore the image matching node/.image-id and run ./arber check before upgrading."
+    old_ref=$image
+    old_id=$(<node/.image-id)
+    current=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$old_ref" 2>/dev/null) ||
+        fail "Cannot inspect the current image. Check docker image ls and retry."
+    [[ $old_id =~ ^sha256:[0-9a-f]{64}$ && $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+        fail "Cannot identify this installation. Check the installed release with ./arber doctor."
+    [[ $old_ref == "arber:$current" || $old_ref =~ ^ghcr\.io/solanavault/vault-mev-arber@sha256:[0-9a-f]{64}$ ]] ||
+        fail "Unexpected image reference. Check ARBER_IMAGE against the installed release."
+    ok "v$current"
+    resolve_release
+    step "Comparing releases"
+    if [[ $tag == "v$current" ]]; then
+        ok "Already on $tag. No changes or restart needed."
+        return
+    fi
+    if [[ $(printf '%s\n' "v$current" "$tag" | sort -V | head -n 1) != "v$current" ]]; then
+        warning "Installed v$current is newer than $tag. Keeping the current image."
+        return
+    fi
+    ok "v$current → $tag"
+    load_archive
+    check_platform "${tag#v}"
+    lock_installation
+    python3 -B arber_upgrade.py "$step_number" "$project" "$old_ref" "$old_id" "$image"
 }
 
 run_config_check() {
@@ -593,13 +665,14 @@ runtime_status() {
 }
 
 case "${1:-}" in
-    init) shift; install_kit "$@" ;;
+    init) shift; lock_installation; install_kit "$@" ;;
+    upgrade) shift; upgrade_image "$@" ;;
     cpus) cpu_placement show ;;
     check) check_config ;;
     doctor) doctor ;;
-    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; preflight; "${compose[@]}" up -d --pull never ;;
-    stop) "${compose[@]}" stop ;;
+    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; lock_installation; preflight; "${compose[@]}" up -d --pull never ;;
+    stop) lock_installation; "${compose[@]}" stop ;;
     status) runtime_status ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
-    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
+    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | upgrade | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
 esac

@@ -85,6 +85,12 @@ class StatusTests(unittest.TestCase):
         self.assertIn("Different Compose checkout", self.snapshot())
         self.assertEqual(self.visited, [])
 
+    def test_stopped_container_may_predate_an_upgrade(self):
+        self.container.update(state="exited", image="sha256:" + "b" * 64)
+        row = runtime.image_row(self.container, self.node)
+        self.assertEqual(row[:2], ("WARNING", "Last container image"))
+        self.assertIn("./arber check", row[3])
+
     def test_startup_is_distinct_from_an_unhealthy_service(self):
         self.container["health"] = "starting"
         self.ready = (503, b'{"ok":false}')
