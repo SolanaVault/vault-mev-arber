@@ -774,7 +774,7 @@ doctor_install() {
             ok "$output"
         else
             if [[ $? == 3 ]]; then fix_vault=true; fi
-            error "Not ready" "${output:-Check the local RPC and rerun ./arber init.}"
+            error "${output:-Check the local RPC and rerun ./arber init.}"
         fi
         step "Checking Vault settlement"
         if output=$(python3 -B arber_settlement.py preflight "$checked_image" 2>/dev/null); then
@@ -782,7 +782,7 @@ doctor_install() {
             printf '%s\n' "$output"
         else
             if [[ $? == 3 ]]; then fix_vault=true; fi
-            error "Not ready" "${output:-Update the operator checkout and rerun ./arber init.}"
+            error "${output:-Update the operator checkout and rerun ./arber init.}"
         fi
     fi
 }
@@ -848,7 +848,7 @@ doctor() {
     else
         ok "Linux AMD64"
         # Give validator fixes even if the wallet, image or Docker is not ready yet.
-        validator_check launch "Checking validator launch and config" "Launch settings match" "Cannot inspect validator"
+        validator_check launch "Checking validator launch and config" "RPC flags and IPC paths match" "Cannot inspect validator"
         validator_check ipc "Checking validator sockets" "Control and account sockets ready" "Socket access failed"
         validator_check rpc "Checking local RPC health" "127.0.0.1:8899 returned ok" "No healthy RPC response"
         validator_check websocket "Checking WebSocket handshake" "127.0.0.1:8900 accepted the connection" "Handshake failed"

@@ -13,6 +13,7 @@ import arber_settlement as setup
 import arber_status as report
 
 PAYER = "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z"
+OLD = "9" * 43
 PAY = "6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH"
 CLEANUP = "So11111111111111111111111111111111111111112"
 BASE = (setup.CLEANUP + "=" + CLEANUP + "\n").encode()
@@ -47,6 +48,178 @@ class SettlementTests(unittest.TestCase):
         setup.PAYER.chmod(0o600)
         setup.ENV.write_bytes(BASE)
         self.record = dict(payer=PAYER, payment=PAY, path=str(setup.KEY.absolute()), state="fresh")
+
+    def wallet_change(self, state="ready", indexed=OLD):
+        self.config = Path.cwd() / "vault.json"
+        self.config.write_bytes(setup.encode(dict(
+            ipc_control_path="/run/arber-ipc/validator/control", metrics_port=9100,
+            get_account_socket=dict(enabled=True, socket_path="/run/arber-ipc/validator/accounts.sock",
+                                    max_inline_data_len=16384),
+            arber_program_index=dict(enabled=True, payer=indexed, liquidation=dict(kamino=True, marginfi=True)))))
+        setup.KEY.parent.mkdir()
+        setup.KEY.write_bytes(b"fixture")
+        setup.KEY.chmod(0o600)
+        self.original = setup.encode(dict(self.record, payer=OLD, state=state, extra="preserve"))
+        setup.RECORD.write_bytes(self.original)
+        self.env = setup.setting(BASE, setup.PAYMENT, PAY)
+        setup.ENV.write_bytes(self.env)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(setup, "schema", return_value=2))
+        stack.enter_context(patch.object(setup, "containers", return_value=[]))
+        # A visible existing PID must not force a restart when live coverage
+        # already proves the new payer is indexed.
+        process = Path.cwd() / "validator"
+        process.mkdir()
+        stack.enter_context(patch.object(setup, "launch", return_value=(self.config, setup.KEY.absolute(), process)))
+        self.live = stack.enter_context(patch.object(setup, "service_status",
+            return_value=dict(LIVE, indexConfig="arber_program_index")))
+        stack.enter_context(patch.object(setup, "public_key", side_effect=lambda path: PAYER if path == setup.PAYER else PAY))
+        self.image = stack.enter_context(patch.object(setup, "invoke", return_value=PROFILE))
+        self.fund = stack.enter_context(patch.object(setup, "funding_guide", return_value=CLEANUP))
+        self.provision = stack.enter_context(patch.object(setup, "provision"))
+        self.rpc = stack.enter_context(patch.object(setup, "rpc", side_effect=["ok", {"covered": [True]}]))
+        self.check = stack.enter_context(patch.object(setup, "preflight"))
+
+    def test_confirmed_switch_keeps_signer_and_existing_reserve_and_checks_live_index(self):
+        self.wallet_change()
+        self.ask.side_effect = [True, True]
+        before = self.config.read_bytes()
+        signer = setup.KEY.stat().st_ino
+        self.assertEqual(setup.main("init", "image"), 0)
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertIn("switch Arber", self.ask.call_args_list[0].args[0])
+        self.assertIn("validator index", self.ask.call_args_list[1].args[0])
+        self.assertEqual(setup.KEY.stat().st_ino, signer)
+        self.assertEqual(setup.ENV.read_bytes(), self.env)
+        self.assertEqual(setup.saved_record(), dict(self.record, state="existing", extra="preserve"))
+        config = json.loads(before)
+        config["arber_program_index"]["payer"] = PAYER
+        self.assertEqual(json.loads(self.config.read_bytes()), config)
+        for path, content in ((self.config, before), (setup.RECORD, self.original)):
+            backup, = path.parent.glob(path.name + ".before-arber-*")
+            self.assertEqual(backup.read_bytes(), content)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.fund.assert_called_once_with(setup.saved_record())
+        self.provision.assert_called_once_with("image", self.env, setup.saved_record(), CLEANUP)
+        self.check.assert_called_once_with("image", self.env, concise=True)
+        self.assertNotIn("restart", self.output.getvalue())
+
+    def test_switch_declined_or_config_declined_does_not_change_payer(self):
+        self.wallet_change()
+        before = self.config.read_bytes()
+        for answers in ([False], [True, False]):
+            self.ask.side_effect = answers
+            self.assertEqual(setup.main("init", "image"), 1)
+            self.assertEqual(setup.RECORD.read_bytes(), self.original)
+            self.assertEqual(self.config.read_bytes(), before)
+            self.assertFalse(list(setup.NODE.glob(".settlement.json.before-arber-*")))
+            self.assertEqual(setup.ENV.read_bytes(), self.env)
+            self.fund.assert_not_called()
+            self.provision.assert_not_called()
+
+    def test_switch_only_authorizes_the_recorded_index_payer(self):
+        self.wallet_change(indexed=CLEANUP)
+        before = self.config.read_bytes()
+        self.assertEqual(setup.main("init", "image"), 1)
+        self.assertIn("different payer", self.output.getvalue())
+        self.assertEqual(setup.RECORD.read_bytes(), self.original)
+        self.assertEqual(self.config.read_bytes(), before)
+        self.fund.assert_not_called()
+
+    def test_switch_preserves_never_funded_state_and_pauses_before_funding(self):
+        self.wallet_change("fresh", indexed=PAYER)
+        self.rpc.side_effect = ["ok", {"covered": [False]}]
+        self.ask.side_effect = [True, False]
+        self.assertEqual(setup.main("init", "image"), 1)
+        self.assertEqual(setup.saved_record(), dict(self.record, extra="preserve"))
+        self.assertNotIn("Config updated", self.output.getvalue())
+        self.fund.assert_not_called()
+        self.provision.assert_not_called()
+
+    def test_switch_blocks_unconfirmed_setup_and_payment_conflicts(self):
+        self.wallet_change("submitted")
+        self.assertEqual(setup.main("init", "image"), 1)
+        self.assertIn("unconfirmed", self.output.getvalue())
+        self.live.return_value = dict(LIVE, indexConfig="arber_program_index", priorityFeeWallet=CLEANUP)
+        self.assertEqual(setup.main("init", "image"), 1)
+        self.assertIn("different payment signer", self.output.getvalue())
+        self.assertEqual(setup.RECORD.read_bytes(), self.original)
+        self.ask.assert_not_called()
+        self.fund.assert_not_called()
+
+    def test_switch_cannot_be_triggered_by_repair_stage_upgrade_or_running_bot(self):
+        self.wallet_change()
+        for action in ("repair", "stage"):
+            self.assertEqual(setup.main(action, "image"), 1)
+        with self.assertRaisesRegex(setup.SetupError, "Trading wallet changed"):
+            setup.prepare("image", self.env, migrating=True)
+        with patch.object(setup, "containers", return_value=[dict(state="running")]):
+            self.assertEqual(setup.main("init", "image"), 1)
+        self.ask.assert_not_called()
+        self.fund.assert_not_called()
+        self.assertEqual(setup.RECORD.read_bytes(), self.original)
+
+    def test_settlement_changed_during_prompt_is_not_overwritten(self):
+        self.wallet_change(indexed=PAYER)
+        edited = setup.encode(dict(self.record, payer=OLD, state="submitted"))
+        def edit_record(_):
+            setup.RECORD.write_bytes(edited)
+            return True
+        self.ask.side_effect = edit_record
+        self.assertEqual(setup.main("init", "image"), 1)
+        self.assertEqual(setup.RECORD.read_bytes(), edited)
+        self.fund.assert_not_called()
+
+    def test_key_substitution_after_confirmation_stops_the_switch(self):
+        self.wallet_change(indexed=PAYER)
+        with patch.object(setup, "public_key", side_effect=[PAYER, PAY, CLEANUP]):
+            self.assertEqual(setup.main("init", "image"), 1)
+        self.assertIn("Wallet changed during setup", self.output.getvalue())
+        self.assertEqual(setup.RECORD.read_bytes(), self.original)
+        self.fund.assert_not_called()
+
+    def test_invalid_saved_state_cannot_reenable_funding_or_print_untrusted_data(self):
+        self.wallet_change()
+        for raw in (b"{}", b"null", self.original.replace(b"ready", b"unknown"),
+                    self.original.replace(OLD.encode(), b"sensitive"),
+                    self.original.replace(b'"ready"', b'"submitted", "state": "fresh"')):
+            setup.RECORD.write_bytes(raw)
+            self.assertEqual(setup.main("init", "image"), 1)
+            self.assertNotIn("sensitive", self.output.getvalue())
+            self.assertEqual(setup.RECORD.read_bytes(), raw)
+        self.ask.assert_not_called()
+        self.fund.assert_not_called()
+
+    def test_doctor_checks_config_payer_even_if_live_index_covers_all_rules(self):
+        self.wallet_change()
+        self.rpc.side_effect = [{"covered": [True]}]
+        self.assertEqual(setup.main("coverage", "image"), 1)
+        output = self.output.getvalue()
+        self.assertIn("differs on disk", output)
+        self.assertIn("1/1", output)
+        self.assertIn(OLD, output)
+        self.assertIn(PAYER, output)
+        self.ask.assert_not_called()
+
+    def test_three_unrelated_missing_rules_do_not_imply_a_payer_mismatch(self):
+        self.wallet_change(indexed=PAYER)
+        self.image.return_value = dict(PROFILE, program_accounts=PROFILE["program_accounts"] * 29)
+        self.rpc.side_effect = [{"covered": [True] * 26 + [False] * 3}]
+        self.assertEqual(setup.main("coverage", "image"), 3)
+        self.assertIn("26/29", self.output.getvalue())
+        self.assertNotIn("payer filters", self.output.getvalue())
+        self.assertNotIn("Saved payer", self.output.getvalue())
+
+    def test_doctor_reports_payment_mismatch_separately_and_sanitizes_values(self):
+        with patch.object(setup, "public_key", return_value=PAYER):
+            for saved in (PAYER, OLD):
+                setup.RECORD.write_bytes(setup.encode(dict(self.record, payer=saved)))
+                with self.assertRaises(setup.SetupError) as error:
+                    setup.preflight("image", setup.setting(BASE, setup.PAYMENT, "sensitive"))
+                self.assertIn("Payment wallet mismatch", str(error.exception))
+                self.assertEqual("Trading wallet changed" in str(error.exception), saved == OLD)
+                self.assertNotIn("sensitive", str(error.exception))
 
     def test_existing_settings_preserved_and_duplicates_rejected(self):
         env = b"# comment\r\nOTHER=1\r\n" + setup.PAYMENT.encode() + b"=\r\nLAST=2"

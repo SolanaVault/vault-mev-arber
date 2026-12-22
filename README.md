@@ -57,6 +57,26 @@ Use `./arber status` for health and updates, `./arber logs` for live logs and `.
 
 To change `ARBER_MAX_POOLS` or `ARBER_ATA_CLEANER_DESTINATION_WALLET`, edit `node/.env` and restart Arber.
 
+### Switch to another trading wallet
+
+1. Stop Arber with `./arber stop`. Back up your current trading key securely.
+   Put the replacement key at `node/keys/payer.json`, owned by the validator
+   user with mode `0600`. Keep your validator payment key and `node/.settlement.json`.
+2. Run `./arber init` in a terminal. Compare the saved and current public
+   addresses before confirming. Even with `--yes`, switching requires your approval.
+   Arber backs up the settlement record and keeps the payment signer and funding history.
+3. If the validator config still names the saved payer, review the separate
+   prompt to back it up and update the index. If the file already names the
+   new payer, `init` checks the running validator. Restart manually during
+   maintenance only when needed, wait for catch-up and rerun `./arber init`.
+4. Review any simulated setup transaction for the new payer's balance snapshot
+   and wrapped SOL account. Signing requires separate approval. Run
+   `./arber doctor --check-only` before restarting Arber.
+
+If a wallet change was unexpected, decline and restore the original trading key.
+`./arber doctor` distinguishes the saved payer, the key on disk and the validator's
+index coverage. It cannot approve a wallet switch.
+
 <details>
 <summary>Manual socket setup, older installations and recovery</summary>
 

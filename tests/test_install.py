@@ -294,6 +294,11 @@ def rpc(method, params=()):
     if method == 'getHealth':
         return 'ok'
     if method == 'getVaultMevProgramAccountsStatus':
+        if os.environ.get('TEST_SWITCH'):
+            rules, = params
+            assert len(rules) == 29 and all('protected' not in rule for rule in rules)
+            active = 1 if Path("new-index").exists() else 2
+            return dict(covered=[not rule['memcmp'] or rule['memcmp'][0][1] == [active] * 32 for rule in rules])
         return dict(covered=[True])
     if method == 'getGenesisHash':
         return PROGRAM
@@ -306,6 +311,28 @@ def rpc(method, params=()):
     raise AssertionError(method)
 
 def invoke(image, payer, action, data=None, fresh=False, approval=None):
+    if os.environ.get('TEST_SWITCH'):
+        assert not fresh
+        if action == 'profile':
+            address = [1 if payer == os.environ["TEST_PAYER"] else 2] * 32
+            rules = [dict(program=PROGRAM, memcmp=[], protected=True) for _ in range(26)]
+            for program, offset in (("AddressLookupTab1e1111111111111111111111111", 22),
+                                    ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", 32),
+                                    ("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", 32)):
+                rules.append(dict(program=program, memcmp=[[offset, address]], protected=True))
+            return dict(payer=payer, program=PROGRAM, protocol=11, program_accounts=rules)
+        assert payer == os.environ['TEST_PAYER'] and Path('new-index').exists()
+        if action == 'prepare' and not Path('provisioned').exists():
+            return dict(ready=False, genesis=PROGRAM, payer=payer, payment=os.environ['TEST_PAYMENT'],
+                        approval=PROGRAM, reserve=100, fee=1, total=201, snapshot='PDA',
+                        wsol='ATA', snapshotRent=100, wsolRent=100, funding=0)
+        if action == 'apply':
+            assert approval == PROGRAM
+            Path('provisioned').touch(exist_ok=False)
+        if action == 'preflight':
+            assert Path('provisioned').exists()
+            return dict(history=True, rules=29)
+        return dict(ready=True, genesis=PROGRAM, reserve=100)
     if action == 'profile':
         return dict(payer=payer, program=PROGRAM, protocol=11, program_accounts=[dict(
                     program=PROGRAM, protected=True, partition_pubkey_offset=None)])
@@ -935,6 +962,70 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         finally:
             os.close(master)
             os.close(slave)
+
+    def test_payer_switch_diagnoses_stale_index_and_resumes_after_manual_restart(self):
+        self.installed_host(paired=True)
+        payer, payment, cleanup, launcher = self.wallets
+        old = "9" * 43
+        node = self.root / "node"
+        signer = node / "validator-keys/priority-fee.json"
+        signer.parent.mkdir()
+        for key in (signer, node / "keys/payer.json"):
+            key.write_text("fixture")
+            key.chmod(0o600)
+        for marker in ("restarted", "deposited", "funded"):
+            (self.root / marker).touch()
+        env = node / ".env"
+        env.write_text(env.read_text().replace("ARBER_ATA_CLEANER_DESTINATION_WALLET=",
+                       "ARBER_ATA_CLEANER_DESTINATION_WALLET=" + cleanup)
+                       .replace("ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=", "ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=" + payment))
+        record = node / ".settlement.json"
+        record.write_text(json.dumps(dict(path=str(signer), payer=old, payment=payment, state="ready")))
+        config = self.root / "vault-mev.json"
+        config.write_text(json.dumps({
+            "ipc_control_path": "/run/arber-ipc/validator/control",
+            "get_account_socket": {"enabled": True, "socket_path": "/run/arber-ipc/validator/accounts.sock",
+                                   "max_inline_data_len": 16384, "max_response_bytes": 16777216},
+            "arber_program_index": {"enabled": True, "payer": payer, "liquidation": {"kamino": True, "marginfi": True}},
+        }))
+        settings = dict(TEST_PAYER=payer, TEST_PAYMENT=payment, TEST_SWITCH="1", TEST_VAULT_CONFIG=str(config))
+        keep = {p: p.read_bytes() for p in (config, env, signer, node / "keys/payer.json", launcher)}
+        original = record.read_bytes()
+        self.doctor_reply(args=("--check-only",), ok=False, **settings)
+        for hint in ("26/29", "lookup tables", "SPL Token", "Token-2022", "Saved payer has 29/29",
+                     "config on disk matches", "Trading wallet changed", old, payer, "./arber init"):
+            self.assertIn(hint, self.output)
+        self.assertNotIn("Optional repairs", self.output)
+        self.cli("init", "--skip-cpu", "--yes", **settings)
+        self.assertEqual(record.read_bytes(), original)
+        self.assertFalse(list(node.glob(".settlement.json.before-arber-*")))
+        self.ipc_reply("yes", "no", **settings)
+        self.assertIn("Restart the validator manually", self.output)
+        self.assertIn("No SOL sent", self.output)
+        self.assertEqual(json.loads(record.read_bytes())["state"], "existing")
+        self.assertFalse((self.root / "provisioned").exists())
+        (self.root / "new-index").touch()
+        self.ipc_reply("no", **settings)
+        self.assertNotIn("switch Arber", self.output)
+        self.assertIn("Simulation passed", self.output)
+        self.assertIn("funding 0.000000000 SOL", self.output)
+        self.assertFalse((self.root / "provisioned").exists())
+        calls = self.ipc_reply("yes", **settings)
+        self.assertIn("Setup finished", self.output)
+        self.assertTrue((self.root / "provisioned").exists())
+        self.assertEqual(json.loads(record.read_bytes()), dict(path=str(signer), payer=payer, payment=payment, state="ready"))
+        self.cli("init", "--skip-cpu", **settings)
+        self.assertIn("Setup finished", self.output)
+        self.doctor_reply(args=("--check-only",), **settings)
+        self.assertIn("All 29 image queries covered", self.output)
+        self.assertIn("All checks passed", self.output)
+        backup, = node.glob(".settlement.json.before-arber-*")
+        self.assertEqual(backup.read_bytes(), original)
+        for path, data in keep.items():
+            self.assertEqual(path.read_bytes(), data)
+        self.assertNotIn("solana-keygen new", calls)
+        self.assertNotIn("systemctl", calls)
+        self.assertNotIn(" up -d", calls)
 
     def test_doctor_approves_ipc_repair_only_and_rechecks_once(self):
         self.installed_host()

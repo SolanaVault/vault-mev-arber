@@ -69,6 +69,32 @@ def encode(value):
     return (json.dumps(value, indent=2) + "\n").encode()
 
 
+def backup_and_save(path, original, updated):
+    fd, backup = tempfile.mkstemp(prefix=path.name + ".before-arber-", dir=path.parent)
+    with os.fdopen(fd, "wb") as saved:
+        saved.write(original)
+    save(path, encode(updated), original)
+    return shlex.quote(backup)
+
+
+def saved_record():
+    if RECORD.is_symlink():
+        raise SetupError("Restore node/.settlement.json as a regular file before setup.")
+    if not RECORD.exists():
+        return {}
+    try:
+        record = json.loads(read_file(RECORD), object_pairs_hook=unique_object)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SetupError("Cannot read node/.settlement.json. Check the original settlement record.") from exc
+    if (not isinstance(record, dict) or not isinstance(record.get("path"), str)
+            or not Path(record["path"]).is_absolute()
+            or not all(isinstance(record.get(k), str) and ADDRESS.fullmatch(record[k])
+                       for k in ("payer", "payment"))
+            or record.get("state") not in ("fresh", "existing", "submitted", "ready")):
+        raise SetupError("Invalid node/.settlement.json. Restore the saved settlement record before retrying.")
+    return record
+
+
 def setting(data, name, value=None):
     # Do not source .env. Refuse ambiguous assignments and preserve unrelated bytes.
     key = name.encode()
@@ -229,10 +255,8 @@ def trading_payer(data, migrating):
     return public_key(PAYER)
 
 
-def keypair(payer, data, running_key, active):
-    if RECORD.is_symlink():
-        raise SetupError("Restore node/.settlement.json as a regular file before setup.")
-    previous = json.loads(read_file(RECORD)) if RECORD.exists() else {}
+def keypair(payer, data, running_key, active, *, allow_change=False):
+    previous = saved_record()
     configured = setting(data, PAYMENT)
     paths = [p for p in (running_key, Path(os.environ["ARBER_PRIORITY_FEE_KEYPAIR"])
                          if os.environ.get("ARBER_PRIORITY_FEE_KEYPAIR") else None,
@@ -242,8 +266,9 @@ def keypair(payer, data, running_key, active):
     check_path(path, data)
     if any(p.resolve() != path.resolve() for p in paths):
         raise SetupError("Conflicting payment keypair paths. Resolve the validator and installation settings first.")
-    if previous and previous["payer"] != payer:
-        raise SetupError("Trading address changed. Review payer, snapshot and validator rules before migrating.")
+    changing = bool(previous) and previous["payer"] != payer
+    if changing and not allow_change:
+        raise SetupError("Trading wallet changed. Stop Arber and run ./arber init to review the change.")
     if not previous and (configured or active) and not paths:
         raise SetupError("Restore the existing signer and supply ARBER_PRIORITY_FEE_KEYPAIR on the host.")
     fresh = False
@@ -264,11 +289,42 @@ def keypair(payer, data, running_key, active):
         raise SetupError("Validator loaded a different payment signer. Check --vault-mev-priority-fee-keypair.")
     if any(value and value != payment for value in (previous.get("payment"), configured)):
         raise SetupError("Local keypair and saved payment address differ. Reconcile before continuing.")
-    record = dict(path=str(path), payer=payer, payment=payment,
+    if changing:
+        # Keep the original record until the operator approves both the payer
+        # and any edits required by the validator config.
+        return previous
+    record = dict(previous, path=str(path), payer=payer, payment=payment,
                   state="fresh" if fresh else previous.get("state", "existing"))
     if record != previous:
         save(RECORD, encode(record))
     return record
+
+
+def confirm_payer_change(record, payer):
+    if record["state"] == "submitted":
+        raise SetupError("Previous setup transaction unconfirmed. Restore the previous trading wallet and "
+                         "reconcile its transaction history with ./arber init before changing payers.")
+    raw = read_file(RECORD)
+    if json.loads(raw, object_pairs_hook=unique_object) != record:
+        raise SetupError("Settlement record changed. Rerun ./arber init.")
+    status("WARNING", "Trading wallet changed", "      ")
+    print("      Saved payer     ", record["payer"])
+    print("      Current payer   ", payer)
+    print("      Payment signer and funding history will be preserved.")
+    if not confirm("Back up the settlement record and switch Arber to the current payer?"):
+        raise SetupError("Saved payer unchanged. Restore the original key or confirm the switch in a terminal.")
+    return raw
+
+
+def switch_payer(record, payer, raw):
+    if public_key(PAYER) != payer or public_key(Path(record["path"])) != record["payment"]:
+        raise SetupError("Wallet changed during setup. Rerun ./arber init before continuing.")
+    # The snapshot and WSOL account belong to the payer. Only a genuinely
+    # new, never-funded payment key may still be eligible for initial funding.
+    updated = dict(record, payer=payer, state="fresh" if record["state"] == "fresh" else "existing")
+    backup = backup_and_save(RECORD, raw, updated)
+    status("OK", "Trading wallet updated. Backup " + backup, "      ")
+    return updated
 
 
 def invoke(image, payer, action, data=None, fresh=False, approval=None):
@@ -362,7 +418,7 @@ def compact_index(profile):
     return index
 
 
-def merge(existing, generated, required_rules=()):
+def merge(existing, generated, required_rules=(), *, previous_payer=None):
     result = dict(existing)
     result["ipc_control_path"] = generated["ipc_control_path"]
     result["get_account_socket"] = {**existing.get("get_account_socket", {}), **generated["get_account_socket"]}
@@ -405,8 +461,8 @@ def merge(existing, generated, required_rules=()):
             result.pop("program_accounts", None)
         if "max_keys" in current:
             raise SetupError("Remove obsolete arber_program_index.max_keys before upgrading.")
-        if current.get("payer") and current["payer"] != generated["arber_program_index"]["payer"]:
-            raise SetupError("Existing index covers a different payer. Review the configuration.")
+        if current.get("payer") and current["payer"] not in (generated["arber_program_index"]["payer"], previous_payer):
+            raise SetupError("Existing index covers a different payer. Review arber_program_index.payer manually.")
         compact = generated["arber_program_index"]
         index = {**current, **compact}
         if "liquidation" in compact:
@@ -415,7 +471,7 @@ def merge(existing, generated, required_rules=()):
     return result
 
 
-def configure(profile, config, mode):
+def configure(profile, config, mode, *, previous_payer=None):
     generated = {"ipc_control_path": "/run/arber-ipc/validator/control",
                  "get_account_socket": {"enabled": True, "socket_path": "/run/arber-ipc/validator/accounts.sock"}}
     if mode == "arber_program_index":
@@ -463,7 +519,7 @@ def configure(profile, config, mode):
         parsed = json.loads(raw, object_pairs_hook=unique_object)
         if not isinstance(parsed, dict):
             raise ValueError
-        updated = merge(parsed, generated, profile["program_accounts"])
+        updated = merge(parsed, generated, profile["program_accounts"], previous_payer=previous_payer)
     except SetupError as exc:
         status("WARNING", f"{exc} Merge {output} manually.", "      ")
         return None, False
@@ -471,18 +527,24 @@ def configure(profile, config, mode):
         status("WARNING", f"Merge {output} manually. Preserve unrelated validator settings.", "      ")
         return None, False
     prompt = f"Back up {filename} and apply the IPC and index settings?"
+    payer_only = False
     if mode == "arber_program_index" and updated != parsed:
         kept = len(updated.get("program_accounts", []))
         removed = len(parsed.get("program_accounts", [])) - kept
-        print(f"      Matching image rules replaced by compact settings: {removed}. Explicit rules retained: {kept}.")
+        if removed:
+            print(f"      Matching image rules replaced by compact settings: {removed}. Explicit rules retained: {kept}.")
         prompt = f"Back up {filename} and apply the compact Arber index and IPC settings?"
+        index = parsed.get("arber_program_index", {})
+        if previous_payer and index.get("payer") == previous_payer:
+            payer_only = updated == dict(parsed, arber_program_index=dict(index, payer=profile["payer"]))
+            prompt = f"Back up {filename} and update the validator index to the current payer?"
+            if not payer_only:
+                print("      This also applies the generated IPC and index settings.")
     if updated != parsed and confirm(prompt):
-        fd, backup = tempfile.mkstemp(prefix=config.name + ".before-arber-", dir=config.parent)
-        with os.fdopen(fd, "wb") as saved:
-            saved.write(raw)
-        save(config, encode(updated), raw)
-        status("OK", "Config updated. Backup " + shlex.quote(backup), "      ")
-        return config, True
+        backup = backup_and_save(config, raw, updated)
+        status("OK", "Config updated. Backup " + backup, "      ")
+        # The live coverage check can prove a payer-only edit is already loaded.
+        return config, not payer_only
     if updated != parsed:
         status("WARNING", f"Merge {output} manually before the validator restart.", "      ")
         return None, False
@@ -536,7 +598,7 @@ def service_status():
     return live
 
 
-def check_coverage(profile):
+def coverage(profile):
     # The validator may still be using its previous configuration. Query the
     # loaded rules even when the file on disk looks correct.
     rules = [{key: value for key, value in rule.items() if key != "protected"}
@@ -548,20 +610,83 @@ def check_coverage(profile):
     if not rules or not isinstance(covered, list) or len(covered) != len(rules) or not all(
             isinstance(value, bool) for value in covered):
         raise SetupError("Invalid Vault index status. Check the validator version and RPC response.")
-    if not all(covered):
-        raise SettingsNeeded(f"Only {sum(covered)}/{len(rules)} queries covered. Rerun ./arber init, review "
-                             "the trading payer and index settings, then restart the validator during maintenance.")
-    return len(rules)
+    return covered
 
 
-def readiness_issue(profile):
+def configured_payer():
+    # Process discovery, permissions and JSON5 warnings have their own doctor
+    # step. Never guess a config path or treat an unreadable file as a match.
+    try:
+        config, _, _ = launch()
+        if config:
+            data = json.loads(read_file(config), object_pairs_hook=unique_object)
+            index = data.get("arber_program_index", {})
+            payer = index.get("payer")
+            if index.get("enabled") is True and isinstance(payer, str) and ADDRESS.fullmatch(payer):
+                return payer
+    except FAILURES + (AttributeError, RecursionError):
+        pass
+    return None
+
+
+# Identify the actual uncovered filters. A gap of three can also be unrelated
+# to the wallet, for example when optional program groups are disabled.
+PAYER_FILTERS = {
+    ("AddressLookupTab1e1111111111111111111111111", 22): "lookup tables",
+    ("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", 32): "SPL Token",
+    ("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", 32): "Token-2022",
+}
+
+
+def payer_filter(rule):
+    for offset, value in rule.get("memcmp") or ():
+        name = PAYER_FILTERS.get((rule["program"], offset))
+        if name and len(value) == 32:
+            return name
+    return None
+
+
+def check_coverage(profile, *, index_payer=None, image=None):
+    covered = coverage(profile)
+    payer = profile["payer"]
+    count = f"{sum(covered)}/{len(covered)} queries covered"
+    if index_payer and index_payer != payer:
+        raise SetupError(f"Validator index payer differs on disk. Live RPC reports {count}.\n"
+                         f"      Current payer    {payer}\n      Configured payer {index_payer}\n"
+                         "      Run ./arber init to review arber_program_index.payer before the next restart.")
+    if all(covered):
+        return len(covered)
+    missing = [payer_filter(rule) for rule, ok in zip(profile["program_accounts"], covered) if not ok]
+    if all(missing):
+        lines = [f"Only {count}.", f"Missing payer filters for {', '.join(missing)}."]
+        if image:
+            previous = saved_record().get("payer")
+            if previous and previous != payer:
+                # The RPC reports rule matches, never the active payer itself.
+                # Only claim coverage of the old wallet after checking its profile.
+                try:
+                    old = coverage(image_profile(image, previous))
+                    lines.append(f"Saved payer has {sum(old)}/{len(old)} queries covered on the running validator.")
+                except FAILURES:
+                    lines.append("Could not verify coverage for the saved payer.")
+        if index_payer == payer:
+            lines.append("The config on disk matches the current payer.")
+            lines.append("Restart the validator manually during maintenance. After catch-up, rerun ./arber init.")
+        else:
+            lines.append("Check the validator index for the current payer with ./arber init before restarting.")
+        raise SetupError("\n      ".join(lines))
+    raise SettingsNeeded(f"Only {count}. Check the validator index rules with ./arber init "
+                         "before restarting during maintenance.")
+
+
+def readiness_issue(profile, *, index_payer=None):
     try:
         if rpc("getHealth") != "ok":
             return "Validator is catching up. Wait for getHealth to return ok."
     except FAILURES:
         return "Local RPC health check failed. Check getHealth on 127.0.0.1:8899 and wait for catch-up."
     try:
-        check_coverage(profile)
+        check_coverage(profile, index_payer=index_payer)
     except SetupError as exc:
         return str(exc)
     return None
@@ -582,7 +707,7 @@ def wait_for_service(record, process, changed, profile, require_compact=False, a
             issue = "The running validator has not loaded the new settings."
         needs_restart = bool(issue and (live or changed))
         if not issue:
-            issue = readiness_issue(profile)
+            issue = readiness_issue(profile, index_payer=profile["payer"] if require_compact else None)
         if not issue:
             status("OK", "Vault v11, payment signer and settlement program verified", "      ")
             return
@@ -674,7 +799,11 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
     mode = index_mode(live)
     payer = trading_payer(data, migrating)
     profile = image_profile(image, payer)
-    record = keypair(payer, data, signer, live.get("priorityFeeWallet"))
+    record = keypair(payer, data, signer, live.get("priorityFeeWallet"),
+                     allow_change=action == "init" and not migrating and not running)
+    previous_payer = record["payer"] if record["payer"] != payer else None
+    if previous_payer:
+        original_record = confirm_payer_change(record, payer)
     data = setting(data, PAYMENT, record["payment"])
     cleanup = setting(data, CLEANUP)
     if (not migrating and action != "stage" and sys.stdin.isatty()
@@ -683,9 +812,15 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
         if ADDRESS.fullmatch(address) and address not in (payer, record["payment"]):
             if action != "repair" or confirm(f"Save cleanup destination {address} in node/.env?"):
                 data = setting(data, CLEANUP, address)
+    target, changed = configure(profile, config, mode, previous_payer=previous_payer)
+    if previous_payer:
+        if not target:
+            raise SetupError("Saved payer unchanged. Finish the validator config and rerun ./arber init.")
+        if ENV.read_bytes() != original:
+            raise SetupError("node/.env changed. Review the wallet settings and rerun ./arber init.")
+        record = switch_payer(record, payer, original_record)
     if not migrating and data != original:
         save(ENV, data, original)
-    target, changed = configure(profile, config, mode)
     # A missing built-in program or an unavailable RPC cannot be fixed by
     # rewriting a launcher that already has the required flags.
     issue = service_issue(live, record["payment"])
@@ -745,13 +880,26 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
 
 def preflight(image, data, *, concise=False):
     payer = public_key(PAYER)
-    record = json.loads(read_file(RECORD)) if RECORD.is_file() else {}
-    if record.get("payer") != payer or record.get("payment") != setting(data, PAYMENT):
-        if not record or not setting(data, PAYMENT):
-            raise SettingsNeeded("Run ./arber init to reconcile the trading and payment addresses.")
-        raise SetupError("Check the saved trading and payment addresses before retrying.")
-    if record.get("state") != "ready":
-        raise SetupError("Incomplete setup. Check trading wallet history and rerun ./arber init.")
+    record = saved_record()
+    configured = setting(data, PAYMENT)
+    if not record:
+        raise SettingsNeeded("Missing settlement record. Run ./arber init to verify the wallets.")
+    issues = []
+    if record["payer"] != payer:
+        issues.extend(["Trading wallet changed", f"Saved payer      {record['payer']}",
+                       f"Current payer    {payer}",
+                       "If intentional, stop Arber and run ./arber init to migrate. Otherwise restore node/keys/payer.json."])
+    if record["payment"] != configured:
+        address = configured if ADDRESS.fullmatch(configured) else "missing or invalid"
+        issues.extend(["Payment wallet mismatch", f"Saved payment    {record['payment']}",
+                       f"Configured       {address}", f"Verify {PAYMENT} in node/.env against the payment signer."])
+    if issues:
+        error = SettingsNeeded if not configured and record["payer"] == payer else SetupError
+        raise error("\n      ".join(issues))
+    if record["state"] == "submitted":
+        raise SetupError("Setup transaction unconfirmed. Check trading wallet history and rerun ./arber init.")
+    if record["state"] != "ready":
+        raise SetupError("Incomplete setup. Run ./arber init to verify the payment reserve, payer snapshot and WSOL account.")
     check_path(Path(record["path"]), data)
     if public_key(Path(record["path"])) != record["payment"]:
         raise SetupError("Restore the validator payment signer matching the saved public address.")
@@ -773,7 +921,7 @@ def main(action, image):
             return 0
         data = ENV.read_bytes()
         if action == "coverage":
-            count = check_coverage(image_profile(image, public_key(PAYER)))
+            count = check_coverage(image_profile(image, public_key(PAYER)), index_payer=configured_payer(), image=image)
             print(f"All {count} image queries covered by the running validator")
         elif action in ("init", "stage", "repair"):
             if any(item["state"] not in ("created", "exited") for item in containers(PROJECT)):
