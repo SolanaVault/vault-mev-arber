@@ -126,6 +126,7 @@ class InstallTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=15)
             self.output = proc.stdout + proc.stderr
             self.assertNotIn("\033[", self.output)
+        self.exit_code = proc.returncode
         self.assertEqual(proc.returncode == 0, ok, proc.stderr)
         self.assertFalse(list(self.root.glob(".arber-init.*")))
         return (self.root / "calls").read_text()
@@ -221,9 +222,13 @@ class InstallTests(unittest.TestCase):
         # Isolate this subprocess test from any real validator running on the test host.
         with (self.root / "arber_settlement.py").open("a") as helper:
             helper.write("\nlaunch = lambda: (None, None, None)\n"
-                         "def rpc(method):\n"
+                         "def rpc(method, params=()):\n"
                          "    if os.environ.get('OLD_VALIDATOR'): return {}\n"
+                         "    if method == 'getHealth': return 'behind' if os.environ.get('BEHIND') else 'ok'\n"
+                         "    if method == 'getVaultMevProgramAccountsStatus':\n"
+                         "        return dict(covered=[not os.environ.get('GAP')])\n"
                          "    return dict(enabled=True, protocolVersion=11, settlementProgram=PROGRAM,\n"
+                         "                indexConfig='arber_program_index',\n"
                          "                priorityFeeWallet=os.environ['TEST_PAY'])\n")
         self.env = self.env.replace(b"sensitive", b"So11111111111111111111111111111111111111112")
         (self.node / ".env").write_bytes(self.env)
@@ -239,20 +244,35 @@ class InstallTests(unittest.TestCase):
                         TEST_PAYER="FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z",
                         TEST_PAY="6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH")
         calls = self.cli("upgrade", STATE="running", OLD_VALIDATOR="1", ok=False, **settings)
+        self.assertEqual(self.exit_code, 2)
+        self.assertIn("PAUSED", self.output)
+        self.assertNotIn("ERROR", self.output)
         self.assertIn("./arber stop", self.output)
         calls = self.cli("upgrade", STATE="exited", OLD_VALIDATOR="1", ok=False, **settings)
         self.assertIn("No SOL sent", self.output)
+        self.assertIn("Reusing verified", self.output)
+        self.assertNotIn("./arber stop", self.output)
+        for condition, reason in (("BEHIND", "catching up"), ("GAP", "0/1 queries covered")):
+            calls = self.cli("update", STATE="exited", ok=False, **{condition: "1"}, **settings)
+            self.assertIn(reason, self.output)
+            self.assertEqual(self.exit_code, 2)
+            self.assertNotIn("ERROR", self.output)
         self.assertNotIn("--operator prepare", calls)
         generated = json.loads((self.node / "vault-mev.generated.json").read_bytes())
         self.assertEqual(generated["arber_program_index"]["payer"], settings["TEST_PAYER"])
         self.assertNotIn("program_accounts", generated)
         self.assertEqual((self.node / ".env").read_bytes(), self.env)
         self.cli("upgrade", STATE="exited", BAD_SERVICE="1", ok=False, **settings)
+        self.assertEqual(self.exit_code, 1)
+        self.assertIn("ERROR", self.output)
         self.assertIn("getVaultMevStatus", self.output)
         self.assertNotIn("sensitive", self.output)
         self.assertEqual((self.node / ".env").read_bytes(), self.env)
         self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
         calls = self.cli("upgrade", STATE="exited", **settings)
+        self.assertEqual(calls.count("docker image load"), 1)
+        self.assertEqual(calls.count("/download/v1.2.3/arber.tar\n"), 1)
+        self.assertFalse((self.node / ".upgrade-image").exists())
         self.assertIn("Vault index covers all 29", self.output)
         expected = self.env.replace(self.old, b"arber:1.2.3")
         expected += b"\r\nARBER_VAULT_MEV_PRIORITY_FEE_WALLET=" + settings["TEST_PAY"].encode() + b"\r\n"
@@ -266,6 +286,87 @@ class InstallTests(unittest.TestCase):
         for path in (payment, self.node / "keys/payer.json", self.node / "data/journal"):
             self.assertEqual(path.read_bytes(), b"fixture")
 
+    def test_update_migrates_v0310(self):
+        self.migrate_fresh_signer("0.3.10")
+
+    def test_update_migrates_v0311(self):
+        self.migrate_fresh_signer("0.3.11")
+
+    def test_update_migrates_v0312(self):
+        self.migrate_fresh_signer("0.3.12")
+
+    def migrate_fresh_signer(self, version):
+        payer, payment, cleanup, launcher = self.paired_fixture()
+        self.upgrade_fixture("arber:" + version)
+        original = self.env.replace(b"sensitive", cleanup.encode())
+        env = self.node / ".env"
+        pin = self.node / ".image-id"
+        env.write_bytes(original)
+        (self.node / "keys/payer.json").chmod(0o600)
+        config = self.root / "vault-mev.json"
+        config.write_text('{"metrics_port":9463}')
+        proc = self.root / "validator-proc"
+        proc.mkdir()
+        args = f"--vault-mev-config {config} --rpc-port 8899 --full-rpc-api --account-index program-id"
+        launcher.write_text(f"#!/bin/bash\nexec taskset -c 1-3 /opt/agave-validator {args}\n")
+        (proc / "cmdline").write_bytes(("agave-validator\0" + args.replace(" ", "\0")).encode())
+        settings = dict(VERSION=version, PAIR="yes", TEST_PAYER=payer, TEST_PAYMENT=payment,
+                        ARBER_VALIDATOR_LAUNCHER=str(launcher), TEST_VAULT_CONFIG=str(config))
+
+        def run(action, state, answers, ok=False):
+            master, slave = os.openpty()
+            try:
+                os.write(master, (answers + "\n").encode())
+                return self.cli(action, STATE=state, stdin=slave, terminal=True, ok=ok, **settings)
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        run("update", "running", "yes\nyes\nyes")
+        self.assertEqual(self.exit_code, 2)
+        self.assertIn("\033[33mPAUSED\033[0m", self.output)
+        self.assertNotIn("ERROR", self.output)
+        self.assertIn("./arber stop", self.output)
+        self.assertIn("vault/v4.5.1-jito", self.output)
+        self.assertIn("Restart the validator manually", self.output)
+        self.assertIn("./arber upgrade", self.output)
+        self.assertIn("--account-index program-id", self.output)
+        self.assertIn("other RPC clients", self.output)
+        self.assertIn(args, launcher.read_text())
+        self.assertIn("taskset -c 1-3", launcher.read_text())
+        self.assertIn("--vault-mev-priority-fee-keypair", launcher.read_text())
+        index = json.loads(config.read_bytes())
+        self.assertEqual(index["arber_program_index"]["payer"], payer)
+        self.assertEqual(index["metrics_port"], 9463)
+        self.assertTrue((self.node / "validator-keys/priority-fee.json").is_file())
+        self.assertFalse((self.root / "funded").exists())
+        self.assertEqual(env.read_bytes(), original)
+        self.assertEqual(pin.read_bytes(), self.old_id)
+        self.assertEqual((self.node / ".upgrade-image").stat().st_mode & 0o777, 0o600)
+
+        (self.root / "restarted").touch()
+        run("upgrade", "exited", "no")
+        self.assertEqual(self.exit_code, 2)
+        self.assertIn("Simulation passed", self.output)
+        self.assertNotIn("ERROR", self.output)
+        self.assertFalse((self.root / "funded").exists())
+        self.assertEqual(env.read_bytes(), original)
+        calls = run("update", "exited", "yes", ok=True)
+        self.assertIn("Upgrade complete. Arber is stopped", self.output)
+        self.assertTrue((self.root / "funded").exists())
+        self.assertEqual(calls.count("solana-keygen new"), 1)
+        self.assertEqual(calls.count("/arber.tar.sha256"), 3)
+        self.assertEqual(calls.count("/download/v1.2.3/arber.tar\n"), 1)
+        self.assertEqual(calls.count("docker image load"), 1)
+        self.assertNotIn(" up -d", calls)
+        self.assertNotIn("systemctl restart", calls)
+        self.assertFalse((self.node / ".upgrade-image").exists())
+        self.assertEqual(pin.read_bytes(), self.new_id)
+        self.assertEqual(env.read_bytes(), original.replace(self.old, b"arber:1.2.3") +
+                         b"\r\nARBER_VAULT_MEV_PRIORITY_FEE_WALLET=" + payment.encode() + b"\r\n")
+        for name in ("keys/payer.json", "data/journal", "compose.yaml"):
+            self.assertEqual((self.node / name).read_bytes(), b"fixture")
+
     def paired_fixture(self):
         # Exercise the actual CLI and prompts using synthetic keygen, image and RPC.
         payer = "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z"
@@ -278,6 +379,8 @@ class InstallTests(unittest.TestCase):
         stub = """
 def launch():
     config = os.environ.get("TEST_VAULT_CONFIG")
+    if Path("validator-proc").exists():
+        return Path(config), KEY.absolute() if Path("restarted").exists() else None, Path("validator-proc")
     if os.environ.get("TEST_MISSING_PROGRAM"):
         return (Path(config), KEY.absolute(), None)
     return (Path(config) if config else None, None, None)
@@ -545,6 +648,45 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
             self.assertNotIn("sudo ", calls)
             self.assertNotIn("solana-keygen", calls)
             path.unlink()
+
+    def test_update_alias_checks_arguments_and_preserves_a_running_service(self):
+        self.upgrade_fixture()
+        calls = self.cli("update", "v1.2.3", ok=False)
+        self.assertIn("Usage: ./arber upgrade", self.output)
+        self.assertNotIn("curl ", calls)
+        self.cli("update", STATE="running")
+        self.assertIn("Running and healthy", self.output)
+        self.assertEqual((self.root / "live").read_bytes(), self.new_id)
+        calls = self.cli("update", STATE="running")
+        self.assertIn("Already on v1.2.3", self.output)
+        self.assertEqual(calls.count("docker image load"), 1)
+        self.assertEqual(calls.count(" up -d"), 1)
+
+    def test_upgrade_rechecks_digest_and_pins_both_images_before_reuse(self):
+        self.upgrade_fixture()
+        receipt = self.node / ".upgrade-image"
+        digest = self.checksum.split()[0]
+        valid = f"{self.old_id.decode().strip()} arber:1.2.3 {digest} {self.new_id.decode().strip()}\n"
+        for stale in ("garbage", valid.replace("1.2.3", "1.2.2"), valid.replace(digest, "0" * 64),
+                      valid.replace("a" * 64, "c" * 64), valid.replace("b" * 64, "c" * 64)):
+            (self.root / "calls").write_text("")
+            receipt.write_text(stale)
+            calls = self.cli("upgrade", BAD_CONFIG="1", ok=False)
+            self.assertNotIn("Reusing verified", self.output)
+            self.assertIn("docker image load", calls)
+            self.assertEqual((self.node / ".env").read_bytes(), self.env)
+        receipt.write_text(valid)
+        (self.root / "calls").write_text("")
+        calls = self.cli("update", CHECKSUM="0" * 64 + "  arber.tar", ok=False)
+        self.assertIn("SHA-256 mismatch", self.output)
+        self.assertNotIn("docker image load", calls)
+        self.assertNotIn("--version", calls)
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
+        receipt.rename(self.root / "outside")
+        receipt.symlink_to(self.root / "outside")
+        calls = self.cli("update", BAD_CONFIG="1", ok=False)
+        self.assertIn("docker image load", calls)
+        self.assertEqual((self.root / "outside").read_text(), valid)
 
     def test_upgrade_preserves_installation_and_stays_stopped(self):
         self.upgrade_fixture()

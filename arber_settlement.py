@@ -14,7 +14,7 @@ import arber_launcher
 from arber_cpu import validator_processes
 from arber_setup import status
 from arber_status import containers, docker
-from arber_validator import option, read_file
+from arber_validator import option, read_file, standard_index_advice
 
 NODE = Path("node")
 ENV = NODE / ".env"
@@ -39,7 +39,7 @@ class SettingsNeeded(SetupError):
 
 
 class SetupPaused(SetupError):
-    """The operator has seen the issue and chose to resume later."""
+    """A planned stop before sending any transaction."""
 
 
 class FundingNeeded(SetupError):
@@ -279,7 +279,7 @@ def keypair(payer, data, running_key, active, *, allow_change=False):
         print("      Setup can fund it from the trading wallet to exactly the cluster rent minimum.")
         print("      Never send working SOL to the payment address.")
         if not confirm("Generate a dedicated payment keypair on this host?"):
-            raise SetupError("Run ./arber init interactively or supply ARBER_PRIORITY_FEE_KEYPAIR on the host.")
+            raise SetupPaused("Approve payment key creation interactively or supply ARBER_PRIORITY_FEE_KEYPAIR on the host.")
         generate(path)
         fresh = True
     payment = public_key(path)
@@ -387,7 +387,7 @@ def unique_object(pairs):
     return result
 
 
-def index_mode(live):
+def index_mode(live, *, migrating=False):
     # The running binary and the one that will read this file may differ.
     override = os.environ.get("ARBER_VALIDATOR_INDEX_CONFIG")
     mode = override or live.get("indexConfig")
@@ -397,7 +397,7 @@ def index_mode(live):
         status("WARNING", "The running validator requires explicit program_accounts.", "      ")
         if confirm("Prepare compact settings for an upgrade to a validator with arber_program_index support?"):
             mode = "arber_program_index"
-    if mode != "program_accounts" and live.get("indexConfig") != "arber_program_index":
+    if not migrating and mode != "program_accounts" and live.get("indexConfig") != "arber_program_index":
         status("WARNING", "Compact index selected. For older validator binaries see README.md.", "      ")
     return mode or "arber_program_index"
 
@@ -567,7 +567,7 @@ def provision(image, data, record, genesis=None):
         print("      WSOL account", result["wsol"], " rent", result["wsolRent"], "lamports")
         print("      Fee", amount(result["fee"]), "   Total from trading wallet", amount(result["total"]))
         if not confirm("Simulation passed. Sign and send this one setup transaction from the trading wallet?"):
-            raise SetupError("No SOL sent. Rerun interactively to complete account setup.")
+            raise SetupPaused("Account setup requires your approval.")
         if not service_matches(service_status(), record["payment"]):
             raise SetupError("Validator configuration changed. No SOL sent. Recheck the signer and program.")
         # Disable funding retries before submission. A timeout is not proof of failure.
@@ -613,20 +613,22 @@ def coverage(profile):
     return covered
 
 
-def configured_payer():
+def validator_index_settings():
     # Process discovery, permissions and JSON5 warnings have their own doctor
     # step. Never guess a config path or treat an unreadable file as a match.
+    advice = None
     try:
-        config, _, _ = launch()
+        config, _, process = launch()
+        advice = standard_index_advice(process)
         if config:
             data = json.loads(read_file(config), object_pairs_hook=unique_object)
             index = data.get("arber_program_index", {})
             payer = index.get("payer")
             if index.get("enabled") is True and isinstance(payer, str) and ADDRESS.fullmatch(payer):
-                return payer
+                return payer, advice
     except FAILURES + (AttributeError, RecursionError):
         pass
-    return None
+    return None, advice
 
 
 # Identify the actual uncovered filters. A gap of three can also be unrelated
@@ -646,7 +648,7 @@ def payer_filter(rule):
     return None
 
 
-def check_coverage(profile, *, index_payer=None, image=None):
+def check_coverage(profile, *, index_payer=None, image=None, migrating=False):
     covered = coverage(profile)
     payer = profile["payer"]
     count = f"{sum(covered)}/{len(covered)} queries covered"
@@ -656,6 +658,9 @@ def check_coverage(profile, *, index_payer=None, image=None):
                          "      Run ./arber init to review arber_program_index.payer before the next restart.")
     if all(covered):
         return len(covered)
+    if migrating:
+        raise SettingsNeeded(f"Only {count}. Check the generated validator index for the trading payer. "
+                             "Restart manually after any changes and wait for catch-up.")
     missing = [payer_filter(rule) for rule, ok in zip(profile["program_accounts"], covered) if not ok]
     if all(missing):
         lines = [f"Only {count}.", f"Missing payer filters for {', '.join(missing)}."]
@@ -679,14 +684,14 @@ def check_coverage(profile, *, index_payer=None, image=None):
                          "before restarting during maintenance.")
 
 
-def readiness_issue(profile, *, index_payer=None):
+def readiness_issue(profile, *, index_payer=None, migrating=False):
     try:
         if rpc("getHealth") != "ok":
             return "Validator is catching up. Wait for getHealth to return ok."
     except FAILURES:
         return "Local RPC health check failed. Check getHealth on 127.0.0.1:8899 and wait for catch-up."
     try:
-        check_coverage(profile, index_payer=index_payer)
+        check_coverage(profile, index_payer=index_payer, migrating=migrating)
     except SetupError as exc:
         return str(exc)
     return None
@@ -721,7 +726,7 @@ def wait_for_service(record, process, changed, profile, require_compact=False, a
         else:
             print("      No change yet.")
         if not confirm("Recheck now?"):
-            raise SetupPaused("Setup paused. No SOL sent.")
+            raise SetupPaused()
 
 
 def amount(lamports):
@@ -792,11 +797,32 @@ def show_launcher_changes(issue, record, target, config, signer):
         print("      Check --rpc-port 8899 and --full-rpc-api in the validator launcher.")
 
 
+def check_migration(profile, process, *, running, needs_restart):
+    advice = standard_index_advice(process)
+    if advice:
+        print("      " + advice)
+    if running or needs_restart:
+        steps = []
+        if running:
+            steps.append("Stop Arber with ./arber stop.")
+        if needs_restart:
+            steps.append("Use the latest SolanaVault/jito-solana vault/v4.5.1-jito with the prepared settings.")
+            steps.append("Restart the validator manually and wait for catch-up.")
+        raise SetupPaused("Continue during maintenance." +
+                          "".join(f"\n      {i}. {step}" for i, step in enumerate(steps, 1)))
+    # A v11 status alone does not prove that the loaded index covers this payer.
+    # Check before asking to fund the payment signer, as well as during preflight.
+    problem = readiness_issue(profile, migrating=True)
+    if problem:
+        raise SetupPaused(problem)
+    status("OK", "Validator ready. Vault index and priority fee settings verified", "      ")
+
+
 def prepare(image, data, migrating=False, running=False, *, action="init"):
     original = data
     config, signer, process = launch()
     live = service_status()
-    mode = index_mode(live)
+    mode = index_mode(live, migrating=migrating)
     payer = trading_payer(data, migrating)
     profile = image_profile(image, payer)
     record = keypair(payer, data, signer, live.get("priorityFeeWallet"),
@@ -824,6 +850,9 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
     # A missing built-in program or an unavailable RPC cannot be fixed by
     # rewriting a launcher that already has the required flags.
     issue = service_issue(live, record["payment"])
+    if migrating and not live:
+        # v10 does not expose getVaultMevStatus even when full RPC is healthy.
+        issue = "Vault v11 status unavailable. Check the validator version and local full RPC after restart."
     # ARBER_VALIDATOR_CONFIG can identify a config file even when the running
     # process has not been started with it.
     config_flag = config
@@ -851,17 +880,15 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
         return data
     if not ADDRESS.fullmatch(setting(data, CLEANUP)) or setting(data, CLEANUP) in (payer, record["payment"]):
         raise SetupError(f"Set {CLEANUP} to a distinct public address in node/.env and retry.")
-    if running:
-        raise SetupError("Migration prepared. Stop Arber with ./arber stop before upgrading the validator. "
-                         "After restart and catch-up, rerun ./arber upgrade.")
-    if not target and (issue or readiness_issue(profile)):
-        raise SetupError("No SOL sent. Finish validator configuration and retry.")
     require_compact = bool(target) and mode == "arber_program_index"
     if migrating:
-        if changed or issue or (require_compact and live.get("indexConfig") == "program_accounts"):
-            raise SetupError("No SOL sent. Upgrade the validator, check its signer and program, and restart. "
-                             "The local getVaultMevStatus must confirm the v11 settings before migration.")
+        if not target:
+            raise SetupPaused("Finish the validator config merge before continuing.")
+        older = require_compact and live.get("indexConfig") == "program_accounts"
+        check_migration(profile, process, running=running, needs_restart=bool(changed or issue or older))
     else:
+        if not target and (issue or readiness_issue(profile)):
+            raise SetupError("No SOL sent. Finish validator configuration and retry.")
         wait_for_service(record, process, changed, profile, require_compact=require_compact, announced=announced)
     while True:
         genesis = funding_guide(record) if not migrating else None
@@ -869,7 +896,9 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
             result = provision(image, data, record, genesis)
             break
         except FundingNeeded as exc:
-            if migrating or not confirm(f"{exc} Recheck after funding {payer}?"):
+            if migrating:
+                raise SetupPaused(f"{exc}\n      Trading wallet {payer}") from exc
+            if not confirm(f"{exc} Recheck after funding {payer}?"):
                 raise
     if migrating:
         status("OK", f"Payment reserve {result['reserve']} lamports, snapshot and WSOL account ready", "      ")
@@ -921,8 +950,11 @@ def main(action, image):
             return 0
         data = ENV.read_bytes()
         if action == "coverage":
-            count = check_coverage(image_profile(image, public_key(PAYER)), index_payer=configured_payer(), image=image)
+            index_payer, advice = validator_index_settings()
+            count = check_coverage(image_profile(image, public_key(PAYER)), index_payer=index_payer, image=image)
             print(f"All {count} image queries covered by the running validator")
+            if advice:
+                print("      " + advice)
         elif action in ("init", "stage", "repair"):
             if any(item["state"] not in ("created", "exited") for item in containers(PROJECT)):
                 raise SetupError("Arber is active. Stop it before changing settlement settings.")
@@ -930,7 +962,9 @@ def main(action, image):
         else:
             preflight(image, data)
         return 0
-    except SetupPaused:
+    except SetupPaused as exc:
+        if str(exc):
+            status("WARNING", str(exc), "      ")
         print("      No SOL sent.")
         return 1
     except FAILURES as exc:

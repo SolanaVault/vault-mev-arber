@@ -24,7 +24,7 @@ NODE = Path("node")
 
 def status(label, message, indent=""):
     if sys.stdout.isatty() and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb":
-        color = {"OK": 32, "WARNING": 33, "ERROR": 31}[label]
+        color = {"OK": 32, "WARNING": 33, "PAUSED": 33, "ERROR": 31}[label]
         label = f"\033[{color}m{label}\033[0m"
     print(f"{indent}{label}  {message}")
 

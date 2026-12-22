@@ -37,6 +37,38 @@ def option(args, name):
     return None
 
 
+def standard_index_advice(process):
+    """Report only known launch flags. Never infer which other RPC clients use them."""
+    if not process:
+        return None
+    try:
+        args = os.fsdecode(read_file(process / "cmdline")).rstrip("\0").split("\0")
+    except OSError:
+        return None
+    indexes = set()
+    filters = set()
+    reading = False
+    for arg in args[1:]:
+        if arg == "--":
+            break
+        if arg.startswith("-"):
+            name, _, arg = arg.partition("=")
+            reading = name == "--account-index"
+            if name in ("--account-index-include-key", "--account-index-exclude-key"):
+                filters.add(name)
+        if reading:
+            indexes.update(value for value in arg.split(",")
+                           if value in ("program-id", "spl-token-owner", "spl-token-mint"))
+    if not indexes:
+        return None
+    flags = ", ".join("--account-index " + name for name in sorted(indexes))
+    advice = (f"Vault v11 uses its own index. Found {flags}.\n"
+              "      After migration, remove only indexes used solely by Arber. Keep those needed by other RPC clients.")
+    if filters:
+        advice += "\n      Review shared filters before removing any flags (" + ", ".join(sorted(filters)) + ")."
+    return advice
+
+
 def config_issues(filename):
     if not filename or not os.path.isabs(filename):
         yield ("Vault MEV needs an absolute config path. Merge the generated IPC and index settings "

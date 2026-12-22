@@ -202,6 +202,21 @@ class SettlementTests(unittest.TestCase):
         self.assertIn(PAYER, output)
         self.ask.assert_not_called()
 
+    def test_doctor_suggests_index_cleanup_only_after_confirming_coverage(self):
+        self.wallet_change(indexed=PAYER)
+        cmdline = Path("validator/cmdline")
+        original = b"agave-validator\0--account-index=spl-token-owner\0--account-index-include-key\0sensitive\0"
+        cmdline.write_bytes(original)
+        self.rpc.side_effect = [{"covered": [False]}, {"covered": [True]}]
+        self.assertNotEqual(setup.main("coverage", "image"), 0)
+        self.assertNotIn("--account-index", self.output.getvalue())
+        self.assertEqual(setup.main("coverage", "image"), 0)
+        self.assertIn("--account-index spl-token-owner", self.output.getvalue())
+        self.assertIn("other RPC clients", self.output.getvalue())
+        self.assertNotIn("sensitive", self.output.getvalue())
+        self.assertEqual(cmdline.read_bytes(), original)
+        self.ask.assert_not_called()
+
     def test_three_unrelated_missing_rules_do_not_imply_a_payer_mismatch(self):
         self.wallet_change(indexed=PAYER)
         self.image.return_value = dict(PROFILE, program_accounts=PROFILE["program_accounts"] * 29)
@@ -338,7 +353,7 @@ class SettlementTests(unittest.TestCase):
     def test_declined_and_uncertain_submission_cannot_resend_reserve(self):
         self.ask.return_value = False
         with patch.object(setup, "invoke", return_value=PLAN) as image:
-            with self.assertRaisesRegex(setup.SetupError, "No SOL"):
+            with self.assertRaisesRegex(setup.SetupPaused, "approval"):
                 setup.provision("image", BASE, self.record)
             self.assertEqual(image.call_count, 1)
             self.assertEqual(self.record["state"], "fresh")
@@ -476,7 +491,7 @@ class SettlementTests(unittest.TestCase):
         self.ask.return_value = False
         with patch.object(setup, "service_status", return_value=dict(LIVE, indexConfig="program_accounts")), \
                 patch.object(setup, "readiness_issue", return_value=None) as ready:
-            with self.assertRaisesRegex(setup.SetupError, "paused"):
+            with self.assertRaises(setup.SetupPaused):
                 setup.wait_for_service(self.record, None, False, PROFILE, require_compact=True)
             ready.assert_not_called()
         self.assertIn("supports arber_program_index", self.output.getvalue())

@@ -53,6 +53,28 @@ class ValidatorTests(unittest.TestCase):
             (self.process / "status").unlink()
             self.assertEqual(doctor.main("launch"), 4)
 
+    def test_account_index_advice_is_read_only_and_omits_keys_and_unrelated_flags(self):
+        args = ["agave-validator", "--account-index", "program-id", "spl-token-owner",
+                "--account-index=spl-token-mint", "--account-index", "program-id",
+                "--account-index-include-key=sensitive", "--identity", "secret"]
+        original = "\0".join(args)
+        self.put("cmdline", original)
+        message = doctor.standard_index_advice(self.process)
+        for name in ("program-id", "spl-token-owner", "spl-token-mint"):
+            self.assertEqual(message.count("--account-index " + name), 1)
+        self.assertIn("--account-index-include-key", message)
+        self.assertIn("other RPC clients", message)
+        for value in ("sensitive", "secret", "--identity"):
+            self.assertNotIn(value, message)
+        self.assertEqual((self.process / "cmdline").read_text(), original)
+        self.put("cmdline", "agave-validator\0--account-index=program-id\0--account-index-exclude-key\0sensitive")
+        self.assertIn("--account-index-exclude-key", doctor.standard_index_advice(self.process))
+        for flags in ("--account-index-include-key\0sensitive", "--account-index=some-future-index",
+                      "--\0--account-index\0program-id", "--accounts-index-path\0program-id"):
+            self.put("cmdline", "agave-validator\0" + flags)
+            self.assertIsNone(doctor.standard_index_advice(self.process))
+        self.assertIsNone(doctor.standard_index_advice(None))
+
     def test_running_validator(self):
         report = self.report()
         self.assertIn("PID 456", report)

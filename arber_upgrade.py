@@ -16,6 +16,7 @@ NODE = Path("node")
 ENV = NODE / ".env"
 PIN = NODE / ".image-id"
 KIT = NODE / "compose.yaml"
+RECEIPT = NODE / ".upgrade-image"
 FAILURES = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, KeyboardInterrupt)
 
 
@@ -85,7 +86,19 @@ def start(project, compose, ref, expected_id):
         raise UpgradeError("The expected container did not become healthy. Check ./arber logs.")
 
 
-def upgrade(number, project, old, old_id, new):
+def remember_image(old_id, new, new_id, archive_sha):
+    """Keep only the verified image identity, never an archive or any settings."""
+    try:
+        if RECEIPT.is_symlink() or (RECEIPT.exists() and not RECEIPT.is_file()):
+            raise OSError
+        settlement.save(RECEIPT, f"{old_id} {new} {archive_sha} {new_id}\n".encode())
+        return True
+    except (OSError, settlement.SetupError):
+        status("WARNING", "Cannot save the image ID for reuse. The next upgrade will download it again.", "      ")
+        return False
+
+
+def upgrade(number, project, old, old_id, new, new_id, archive_sha):
     def step(label):
         nonlocal number
         number += 1
@@ -95,13 +108,14 @@ def upgrade(number, project, old, old_id, new):
     step("Checking Arber service")
     before = snapshot(project, old_id)
     running = bool(before and before["state"] == "running")
-    new_id = image_id(new)
+    if image_id(new) != new_id or image_id(old) != old_id or PIN.read_text().strip() != old_id:
+        raise UpgradeError("Image or installation changed during download. Rerun ./arber upgrade.")
     old_schema, new_schema = settlement.schema(old_id), settlement.schema(new_id)
     migrating = old_schema == 1 and new_schema == 2
     if new_schema < old_schema:
         raise UpgradeError("Cannot revert a paired installation to wallet settlement.")
-    if running and migrating:
-        status("WARNING", "Protocol change. The existing bot will stay running until you stop it.")
+    if migrating and running:
+        status("OK", "Arber will keep running until you stop it.")
     elif running:
         if "--wait-timeout" not in docker("compose", "up", "--help"):
             raise UpgradeError("Update Docker Compose for readiness checks or stop Arber before upgrading.")
@@ -117,13 +131,26 @@ def upgrade(number, project, old, old_id, new):
         raise UpgradeError("Running CPU placement differs from node/.env. Review ./arber cpus and stop Arber first.")
     status("OK", "Using the existing Compose file and CPU placement")
 
+    remembered = False
     if new_schema == 2:
-        step("Checking Vault v11 prerequisites")
-        status("OK", "Using the candidate image for checks")
+        if migrating:
+            step("Preparing Vault MEV v10 → v11")
+            status("OK", "Vault program index and priority fee payments")
+            remembered = remember_image(old_id, new, new_id, archive_sha)
+        else:
+            step("Checking Vault v11 prerequisites")
+            status("OK", "Using the candidate image for checks")
         try:
             if migrating:
                 candidate = settlement.prepare(new_id, candidate, migrating=True, running=running)
             settlement.preflight(new_id, candidate)
+        except settlement.SetupPaused as exc:
+            # Keep a pause distinct from failure and never let "upgrade && start"
+            # start the old image while the validator is being migrated.
+            status("PAUSED", str(exc))
+            print("      Installed image unchanged. No SOL sent.")
+            print("      Resume with ./arber upgrade.")
+            return 2
         except settlement.SetupError as exc:
             raise UpgradeError(f"{exc} Installed image unchanged. Rerun ./arber upgrade after setup.")
 
@@ -193,6 +220,11 @@ def upgrade(number, project, old, old_id, new):
                                    "Follow README.md for recovery.")
             status("OK", "Previous image running and healthy" if restarting else "Previous settings restored")
             return 1
+    if remembered:
+        try:
+            RECEIPT.unlink(missing_ok=True)
+        except OSError:
+            status("WARNING", "Could not clear node/.upgrade-image. Check its permissions.")
     print("\nUpgrade complete. Run ./arber status." if running else
           "\nUpgrade complete. Arber is stopped. Run ./arber doctor before ./arber start.")
     return 0

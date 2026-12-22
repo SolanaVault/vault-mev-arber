@@ -4,6 +4,7 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
 command_name=${1:-}
+if [[ $command_name == update ]]; then command_name=upgrade; fi
 step_number=0
 warnings=0
 errors=0
@@ -178,13 +179,42 @@ download_archive() {
     fetch "${args[@]}"
 }
 
+# The migration records the exact image loaded from a checksum-verified archive.
+# A matching version label alone cannot establish that the local tag is trusted.
+reuse_upgrade_image() {
+    local record=node/.upgrade-image saved current
+    [[ -f $record && ! -L $record && -O $record ]] || return 1
+    IFS= read -r saved < "$record" || return 1
+    current=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) || return 1
+    [[ $current =~ ^sha256:[0-9a-f]{64}$ && $saved == "$old_id $image $archive_sha $current" ]] || return 1
+    verified_id=$current
+}
+
 load_archive() {
     local expected actual loaded label="Downloading Docker archive"
-    step "$label"
+    local resume=false
+    if [[ $command_name == upgrade && -f node/.upgrade-image ]]; then
+        resume=true
+        step "Checking saved Docker image"
+    else
+        step "$label"
+    fi
     command -v sha256sum >/dev/null || fail "Install coreutils for sha256sum and rerun ./arber $command_name."
     expected=$(fetch --max-time 60 "$url/arber.tar.sha256") ||
         fail "Cannot fetch the checksum. Verify $releases/tag/$tag and check GitHub access."
     [[ $expected =~ ^[0-9a-f]{64}\ \ arber\.tar$ ]] || fail "Invalid checksum file. Verify the release before retrying."
+    image="arber:${tag#v}"
+    if [[ $command_name == upgrade ]]; then
+        archive_sha=${expected%% *}
+        if [[ $resume == true ]]; then
+            if reuse_upgrade_image; then
+                ok "Reusing verified $image"
+                return
+            fi
+            ok "No match. Fetching $tag again"
+            step "$label"
+        fi
+    fi
     download_archive "$label" ||
         fail "Check network access and free disk space, then retry ./arber $command_name."
     ok "arber.tar"
@@ -193,13 +223,16 @@ load_archive() {
     [[ $actual == "$expected" ]] || fail "SHA-256 mismatch. No image loaded. Verify the release before retrying."
     ok "SHA-256 matches"
     step "Loading Docker image"
-    image="arber:${tag#v}"
     loaded=$(docker image load -i "$scratch/arber.tar" 2>/dev/null) ||
         fail "Check Docker access and available storage with docker system df, then retry."
     [[ $loaded == "Loaded image: $image" || $loaded == "Loaded image: docker.io/library/$image" ]] ||
         fail "Expected $image. Inspect docker image ls and verify the release archive."
     [[ $(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$image" 2>/dev/null) == "${tag#v}" ]] ||
         fail "Image version mismatch. Verify the archive for $tag before retrying."
+    if [[ $command_name == upgrade ]]; then
+        verified_id=$(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) &&
+            [[ $verified_id =~ ^sha256:[0-9a-f]{64}$ ]] || fail "Cannot identify the loaded Docker image."
+    fi
     ok "$image"
 }
 
@@ -353,11 +386,11 @@ prepare_download() {
 }
 
 check_platform() {
-    local identity version
+    local identity version ref=${2:-$image}
     step "Checking image platform and version"
-    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image" 2>/dev/null) == linux/amd64 ]] ||
+    [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null) == linux/amd64 ]] ||
         fail "Load the verified Linux AMD64 archive and check the image tag with docker image ls."
-    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$image" --version 2>/dev/null) ||
+    identity=$(docker run --rm --platform linux/amd64 --pull never --network none "$ref" --version 2>/dev/null) ||
         fail "The image could not start. Check Linux AMD64 support and docker info."
     read -r _ version _ <<< "$identity"
     [[ -z ${1:-} || $version == "$1" ]] || fail "The binary version differs from the release. Verify the archive."
@@ -527,8 +560,8 @@ verify_image() {
 }
 
 upgrade_image() {
-    local file old_ref old_id current tag url
-    [[ $# == 0 ]] || fail "Usage: ./arber upgrade"
+    local file old_ref old_id current tag url archive_sha verified_id
+    [[ $# == 0 ]] || fail "Usage: ./arber upgrade (alias ./arber update)"
     prepare_download
     step "Checking installed release"
     [[ -d node && ! -L node ]] || fail "Run ./arber upgrade from the existing installation or ./arber init for a new one."
@@ -563,9 +596,9 @@ upgrade_image() {
     fi
     ok "v$current → $tag"
     load_archive
-    check_platform "${tag#v}"
+    check_platform "${tag#v}" "$verified_id"
     lock_installation
-    python3 -B arber_upgrade.py "$step_number" "$project" "$old_ref" "$old_id" "$image"
+    python3 -B arber_upgrade.py "$step_number" "$project" "$old_ref" "$old_id" "$image" "$verified_id" "$archive_sha"
 }
 
 run_config_check() {
@@ -939,7 +972,7 @@ runtime_status() {
     fi
 }
 
-case "${1:-}" in
+case "$command_name" in
     init) shift; lock_installation; install_kit "$@" ;;
     upgrade) shift; upgrade_image "$@" ;;
     cpus) cpu_placement show ;;
@@ -949,5 +982,5 @@ case "${1:-}" in
     stop) lock_installation; "${compose[@]}" stop ;;
     status) runtime_status ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
-    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | upgrade | cpus | check | doctor [--check-only] | start | stop | status | logs"; exit 2 ;;
+    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | upgrade | update | cpus | check | doctor [--check-only] | start | stop | status | logs"; exit 2 ;;
 esac
