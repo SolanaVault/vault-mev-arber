@@ -66,7 +66,8 @@ or set `NO_COLOR=1` for any of the three commands to disable color in a terminal
 
 1. If needed, approve using sudo to install `/etc/tmpfiles.d/arber-ipc.conf`
    and create the socket directories under `/run/arber-ipc`. Systemd recreates
-   them at boot. Conflicting rules, owners or permissions stop setup for review.
+   them at boot. Conflicting rules stop setup. For an owner or permission
+   mismatch, you can [prepare the configuration before restarting](#prepare-the-config-while-an-older-validator-is-running).
 2. With the validator running, review the recommended Arber CPU masks. Approve
    to test them in Docker and save them in `node/.env`. The installer never
    changes the validator's CPU affinity or starts or restarts any service.
@@ -86,6 +87,39 @@ or set `NO_COLOR=1` for any of the three commands to disable color in a terminal
    review the simulated costs and addresses before approving any transfer.
    Setup checks the reserve, snapshot, wrapped SOL account, unwrap simulation
    and discovery rules before reporting success.
+
+### Prepare the config while an older validator is running
+
+If `./arber init` reports a directory ownership or permission mismatch,
+compare the displayed **UID:GID:mode** with the expected values. Check that
+you are the validator user. Leave the live sockets and directories alone.
+
+```sh
+id
+stat -c '%n %F %u:%g:%a' /run/arber-ipc /run/arber-ipc/validator /run/arber-ipc/bot
+cat node/arber-ipc.conf
+```
+
+With a priority-fee image installed, answer **yes** to **Prepare validator
+configuration only**. This choice requires a terminal and a separate answer
+even with `--yes`. Approve any missing keys, the backup and merge of
+`vault-mev.json`, and the proposed launcher changes as needed. If no config
+is detected, check the printed path to `node/vault-mev.generated.json`.
+Setup pauses before CPU placement, funding and startup. A symlink or a
+non-directory at an IPC path still stops setup.
+
+During maintenance, stop the old validator using your normal procedure.
+Before starting the new binary, reconcile the directory owners and modes
+with the reviewed `node/arber-ipc.conf` and check the boot rule. For example,
+if only the mode on the real `validator` directory differs and the UID and
+GID already match, run `chmod 0700 /run/arber-ipc/validator` as its owner.
+Do not recursively change ownership or permissions. Follow the
+[manual directory setup](#2-connect-the-local-validator) if needed.
+
+Start the new validator manually with the updated config and wait for
+catch-up. Run `./arber init` again, then `./arber doctor`. If you are still
+using the v0.3.12 **Arber image**, follow the [migration steps](#migrate-from-v0312)
+to prepare settings with the newer image.
 
 ### Payment wallet and setup transaction
 
@@ -125,7 +159,7 @@ Put these optional flags before a version,
 | Option | Effect |
 | --- | --- |
 | `--skip-ipc` | Leave the host socket setup to the administrator. |
-| `--skip-cpu` | Skip CPU discovery and placement. Combine with `--skip-ipc` for staging. |
+| `--skip-cpu` | Skip CPU discovery and placement. Combining this with `--skip-ipc` still allows normal funding prompts. |
 | `--yes` | Approve the IPC setup and an initial CPU plan. Existing active CPU settings are preserved. Without a terminal, sudo must already be authorized. |
 
 ## CPU placement on the validator host

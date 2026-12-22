@@ -2,6 +2,7 @@
 import errno
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -262,7 +263,7 @@ class InstallTests(unittest.TestCase):
         for path in (payment, self.node / "keys/payer.json", self.node / "data/journal"):
             self.assertEqual(path.read_bytes(), b"fixture")
 
-    def test_paired_fresh_init_pauses_resumes_and_never_restarts(self):
+    def paired_fixture(self):
         # Exercise the actual CLI and prompts using synthetic keygen, image and RPC.
         payer = "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z"
         payment = "6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH"
@@ -272,10 +273,15 @@ class InstallTests(unittest.TestCase):
         launcher.chmod(0o700)
         helper = self.root / "arber_settlement.py"
         stub = """
-launch = lambda: (None, None, None)
+def launch():
+    config = os.environ.get("TEST_VAULT_CONFIG")
+    return (Path(config) if config else None, None, None)
+
 def rpc(method, params=()):
     if method == 'getVaultMevStatus':
         if not Path('restarted').exists():
+            if os.environ.get('TEST_VAULT_CONFIG'):
+                raise KeyError('result')  # Older validator lacks getVaultMevStatus.
             return dict(enabled=False)
         return dict(enabled=True, protocolVersion=11, settlementProgram=PROGRAM,
                     priorityFeeWallet=os.environ['TEST_PAYMENT'])
@@ -327,6 +333,11 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
 ''').replace('echo ARBER_IMAGE=arber > "$3/.env.example"',
              'printf "ARBER_IMAGE=arber\\nARBER_VAULT_MEV_PRIORITY_FEE_WALLET=\\n" > "$3/.env.example"'))
 
+        return payer, payment, cleanup, launcher
+
+    def test_paired_fresh_init_pauses_resumes_and_never_restarts(self):
+        payer, payment, cleanup, launcher = self.paired_fixture()
+
         def run(*answers):
             master, slave = os.openpty()
             try:
@@ -366,6 +377,97 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertNotIn("sudo ", calls)
         self.assertNotIn(" up -d", calls)
         self.assertEqual(calls.count("docker image load"), 1)
+
+    def test_ipc_conflict_stages_config_for_old_validator_and_resumes(self):
+        self.linux_host()
+        payer, payment, cleanup, launcher = self.paired_fixture()
+        config = self.root / "vault-mev.json"
+        original = b'{"ipc_control_path":"/old/control","metrics_port":9463}'
+        config.write_bytes(original)
+        live = self.root / "run/arber-ipc/validator"
+        live.mkdir(parents=True)
+        control = live / "control"
+        control.write_text("active")
+        before = (live.stat().st_mode, control.stat().st_ino)
+        settings = dict(TEST_PAYER=payer, TEST_PAYMENT=payment, TEST_VAULT_CONFIG=str(config),
+                        ARBER_VALIDATOR_LAUNCHER=str(launcher), OWNER="1000:1000:755")
+
+        def run(*answers, ok=True, resume=False):
+            master, slave = os.openpty()
+            try:
+                os.write(master, ("\n".join(answers) + "\n").encode())
+                args = ["--skip-cpu"] if resume else ["--yes"]
+                return self.cli("init", *args, stdin=slave, ok=ok, **settings)
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        calls = self.cli("init", "--yes", ok=False, **settings)
+        self.assertIn("UID:GID:mode 1000:1000:755, expected 1000:1000:700", self.output)
+        self.assertNotIn("sudo ", calls)
+        run("no", ok=False)
+        self.assertIn("Prepare validator configuration only", self.output)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse((self.root / "node/.settlement.json").exists())
+
+        calls = run("yes", "yes", "yes", "yes", "yes")
+        self.assertIn("Validator config prepared", self.output)
+        self.assertIn("Preparing validator configuration only", self.output)
+        self.assertIn("Live sockets unchanged. No SOL sent or services restarted", self.output)
+        for text in ("Setup finished", "Simulation passed", "Recheck now", "Checking CPU", "Public cleanup"):
+            self.assertNotIn(text, self.output)
+        self.assertEqual(next(self.root.glob("vault-mev.json.before-arber-*")).read_bytes(), original)
+        updated = json.loads(config.read_text())
+        self.assertEqual(updated["metrics_port"], 9463)
+        self.assertEqual(updated["ipc_control_path"], "/run/arber-ipc/validator/control")
+        self.assertTrue(updated["get_account_socket"]["enabled"])
+        self.assertTrue(updated["program_accounts"])
+        self.assertIn("--vault-mev-priority-fee-keypair", launcher.read_text())
+        self.assertEqual(before, (live.stat().st_mode, control.stat().st_ino))
+        self.assertEqual(control.read_text(), "active")
+        self.assertFalse(self.rule.exists())
+        self.assertNotIn("sudo ", calls)
+        self.assertFalse((self.root / "funded").exists())
+
+        # A healthy endpoint and complete settings must still skip funding.
+        env = self.root / "node/.env"
+        env.write_text(env.read_text().replace("ARBER_ATA_CLEANER_DESTINATION_WALLET=",
+                                                "ARBER_ATA_CLEANER_DESTINATION_WALLET=" + cleanup))
+        (self.root / "restarted").touch()
+        (self.root / "deposited").touch()
+        settings["OWNER"] = "0:0:700"
+        run("yes")
+        self.assertIn("UID:GID:mode 0:0:700, expected 1000:1000:700", self.output)
+        self.assertNotIn("Simulation passed", self.output)
+        self.assertFalse((self.root / "funded").exists())
+
+        # Simulate the operator reconciling IPC and restarting during maintenance.
+        (live.parent / "bot").mkdir()
+        self.rule.write_bytes((self.root / "node/arber-ipc.conf").read_bytes())
+        settings["OWNER"] = "1000:1000:700"
+        calls = run("yes", resume=True)
+        self.assertIn("Setup finished", self.output)
+        self.assertTrue((self.root / "funded").exists())
+        self.assertEqual(calls.count("docker image load"), 1)
+        self.assertEqual(calls.count("solana-keygen new"), 2)
+        self.assertNotIn("sudo ", calls)
+        self.assertNotIn(" up -d", calls)
+
+    def test_unsafe_ipc_paths_cannot_enter_config_staging(self):
+        self.linux_host()
+        self.paired_fixture()
+        path = self.root / "run/arber-ipc/validator"
+        path.parent.mkdir(parents=True)
+        for symlink in (False, True):
+            if symlink:
+                path.symlink_to(self.root)
+            else:
+                path.touch()
+            calls = self.cli("init", "--yes", ok=False)
+            self.assertIn("Expected a real directory", self.output)
+            self.assertNotIn("sudo ", calls)
+            self.assertNotIn("solana-keygen", calls)
+            path.unlink()
 
     def test_upgrade_preserves_installation_and_stays_stopped(self):
         self.upgrade_fixture()
