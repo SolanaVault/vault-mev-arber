@@ -180,7 +180,7 @@ class InstallTests(unittest.TestCase):
                     esac ;;
                 "run "*)
                     if [[ $* == *"--operator profile"* ]]; then
-                        printf '{"payer":"%s","protocol":11,"program":"B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE","program_accounts":[]}\n' "$TEST_PAYER"
+                        printf '{"payer":"%s","protocol":11,"program":"B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE","program_accounts":[{"program":"So11111111111111111111111111111111111111112","protected":true}]}\n' "$TEST_PAYER"
                     elif [[ $* == *"--operator prepare"* ]]; then
                         echo '{"ready":true,"reserve":897000}'
                     elif [[ $* == *"--operator preflight"* ]]; then
@@ -242,7 +242,9 @@ class InstallTests(unittest.TestCase):
         calls = self.cli("upgrade", STATE="exited", OLD_VALIDATOR="1", ok=False, **settings)
         self.assertIn("No SOL sent", self.output)
         self.assertNotIn("--operator prepare", calls)
-        self.assertTrue((self.node / "vault-mev.generated.json").is_file())
+        generated = json.loads((self.node / "vault-mev.generated.json").read_bytes())
+        self.assertEqual(generated["arber_program_index"]["payer"], settings["TEST_PAYER"])
+        self.assertNotIn("program_accounts", generated)
         self.assertEqual((self.node / ".env").read_bytes(), self.env)
         self.cli("upgrade", STATE="exited", BAD_SERVICE="1", ok=False, **settings)
         self.assertIn("getVaultMevStatus", self.output)
@@ -421,7 +423,8 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertEqual(updated["metrics_port"], 9463)
         self.assertEqual(updated["ipc_control_path"], "/run/arber-ipc/validator/control")
         self.assertTrue(updated["get_account_socket"]["enabled"])
-        self.assertTrue(updated["program_accounts"])
+        self.assertEqual(updated["arber_program_index"], {"enabled": True, "payer": payer})
+        self.assertNotIn("program_accounts", updated)
         self.assertIn("--vault-mev-priority-fee-keypair", launcher.read_text())
         self.assertEqual(before, (live.stat().st_mode, control.stat().st_ino))
         self.assertEqual(control.read_text(), "active")
@@ -762,6 +765,12 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
                         websocket) ;;
                         *) exit 98 ;;
                     esac ;;
+                arber_settlement.py)
+                    if [[ $3 == coverage ]]; then
+                        if [[ -n ${GAP:-} ]]; then echo "Only 28/29 queries covered."; exit 1; fi
+                        echo "All 29 image queries covered by the running validator"
+                    elif [[ $3 == preflight ]]; then echo "Settlement ready"
+                    else exit 97; fi ;;
                 arber_cpu.py)
                     cat >/dev/null
                     if [[ -n ${CPU_ERROR:-} ]]; then echo "CPU outside allowed mask." >&2; exit 1; fi
@@ -796,6 +805,18 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertNotIn("sensitive", self.output)
         steps = re.findall(r"^  (\d+)  .+? \.\.\. +OK  ", self.output, re.M)
         self.assertEqual(list(map(int, steps)), list(range(1, 14)))
+
+    def test_doctor_reports_gaps_in_loaded_index(self):
+        self.installed_host()
+        with (self.root / "node/.env").open("a") as env:
+            env.write("ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=placeholder\n")
+        calls = self.cli("doctor", GAP="1", ok=False)
+        self.assertIn("Only 28/29 queries covered", self.output)
+        self.assertNotIn("arber-probe", calls)
+        self.assertIn("Settlement ready", self.output)
+        calls = self.cli("doctor")
+        self.assertIn("All 29 image queries covered", self.output)
+        self.assertIn("arber-probe", calls)
 
     def test_doctor_warnings_remain_advisory(self):
         self.installed_host()

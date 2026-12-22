@@ -688,7 +688,13 @@ doctor_install() {
         error "Configuration rejected" "Check ARBER_ATA_CLEANER_DESTINATION_WALLET and ARBER_MAX_POOLS in node/.env. Run ./arber init for the payment wallet and ./arber check for details."
     fi
     if paired_install; then
-        step "Checking Vault settlement and index"
+        step "Checking live Vault index coverage"
+        if output=$(python3 -B arber_settlement.py coverage "$(<node/.image-id)" 2>/dev/null); then
+            ok "$output"
+        else
+            error "Not ready" "${output:-Check the local RPC and rerun ./arber init.}"
+        fi
+        step "Checking Vault settlement"
         if output=$(python3 -B arber_settlement.py preflight "$(<node/.image-id)" 2>/dev/null); then
             ok "Ready"
             printf '%s\n' "$output"

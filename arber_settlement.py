@@ -303,20 +303,57 @@ def unique_object(pairs):
     return result
 
 
-def merge(existing, generated):
+def index_mode(live):
+    # The running binary and the one that will read this file may differ.
+    override = os.environ.get("ARBER_VALIDATOR_INDEX_CONFIG")
+    mode = override or live.get("indexConfig")
+    if mode not in (None, "program_accounts", "arber_program_index"):
+        raise SetupError("Unknown index format. Check ARBER_VALIDATOR_INDEX_CONFIG and the validator version.")
+    if mode == "program_accounts" and not override:
+        status("WARNING", "The running validator requires explicit program_accounts.", "      ")
+        if confirm("Prepare compact settings for an upgrade to a validator with arber_program_index support?"):
+            mode = "arber_program_index"
+    if mode != "program_accounts" and live.get("indexConfig") != "arber_program_index":
+        status("WARNING", "Use a validator with arber_program_index support on the next start.", "      ")
+        print("      For an older binary, run ARBER_VALIDATOR_INDEX_CONFIG=program_accounts ./arber init instead.")
+    return mode or "arber_program_index"
+
+
+def compact_index(profile):
+    # These groups default off. v0.3.13 still checks Kamino and Marginfi
+    # queries at startup, even without an operator liquidation setting.
+    owners = {rule["program"] for rule in profile["program_accounts"]}
+    groups = {
+        "kamino": "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD",
+        "marginfi": "MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA",
+        "save": "So1endDq2YkqhipRh3WViPa8hdiSpxWy6z3Z6tMCpAo",
+    }
+    index = {"enabled": True, "payer": profile["payer"]}
+    selected = {name: True for name, program in groups.items() if program in owners}
+    if selected:
+        index["liquidation"] = selected
+    return index
+
+
+def merge(existing, generated, required_rules=()):
     result = dict(existing)
     result["ipc_control_path"] = generated["ipc_control_path"]
     result["get_account_socket"] = {**existing.get("get_account_socket", {}), **generated["get_account_socket"]}
+    rules = result.get("program_accounts", [])
+    if not isinstance(rules, list) or not all(isinstance(rule, dict) for rule in rules):
+        raise SetupError("Expected an array of program_accounts rules.")
+    for required in generated.get("program_accounts", required_rules):
+        for previous in rules:
+            if previous.get("program") == required["program"] and (
+                    previous.get("partition_pubkey_offset") != required.get("partition_pubkey_offset")):
+                raise SetupError("Conflicting program index partition. Review the existing rules.")
     if "program_accounts" in generated:
         if "arber_program_index" in result:
-            raise SetupError("Conflicting index formats. Review node/vault-mev.generated.json before merging.")
-        rules = [dict(rule) for rule in result.get("program_accounts", [])]
+            raise SetupError("Compact settings already exist. Check the target validator version before downgrading.")
+        rules = [dict(rule) for rule in rules]
         for required in generated["program_accounts"]:
             key = {k: v for k, v in required.items() if k != "protected" and v not in (None, [])}
             for previous in rules:
-                if previous.get("program") == required["program"] and (
-                        previous.get("partition_pubkey_offset") != required["partition_pubkey_offset"]):
-                    raise SetupError("Conflicting program index partition. Review the existing rules.")
                 if {k: v for k, v in previous.items() if k != "protected" and v not in (None, [])} == key:
                     if required["protected"]:
                         previous["protected"] = True
@@ -325,14 +362,29 @@ def merge(existing, generated):
                 rules.append(required)
         result["program_accounts"] = rules
     else:
-        if "program_accounts" in result:
-            raise SetupError("Conflicting index formats. Review node/vault-mev.generated.json before merging.")
+        # Only remove exact image exports. Keep custom filters, protection,
+        # additional payers and unknown settings intact.
         current = result.get("arber_program_index", {})
+        # A manually disabled group may rely on explicit rules for coverage.
+        # Avoid guessing which filters are redundant in that case.
+        switches = ("global_alts", "pumpswap_detours", "dormant_siblings", "jupiter_venues")
+        if any(current.get(key) is False for key in switches):
+            custom = rules
+        else:
+            custom = [rule for rule in rules if rule not in required_rules]
+        if custom:
+            result["program_accounts"] = custom
+        else:
+            result.pop("program_accounts", None)
         if "max_keys" in current:
             raise SetupError("Remove obsolete arber_program_index.max_keys before upgrading.")
         if current.get("payer") and current["payer"] != generated["arber_program_index"]["payer"]:
             raise SetupError("Existing index covers a different payer. Review the configuration.")
-        result["arber_program_index"] = {**current, **generated["arber_program_index"]}
+        compact = generated["arber_program_index"]
+        index = {**current, **compact}
+        if "liquidation" in compact:
+            index["liquidation"] = {**current.get("liquidation", {}), **compact["liquidation"]}
+        result["arber_program_index"] = index
     return result
 
 
@@ -340,7 +392,7 @@ def configure(profile, record, config, mode):
     generated = {"ipc_control_path": "/run/arber-ipc/validator/control",
                  "get_account_socket": {"enabled": True, "socket_path": "/run/arber-ipc/validator/accounts.sock"}}
     if mode == "arber_program_index":
-        generated[mode] = {"enabled": True, "payer": record["payer"]}
+        generated[mode] = compact_index(profile)
     elif mode == "program_accounts":
         generated[mode] = profile[mode]
     else:
@@ -388,14 +440,20 @@ def configure(profile, record, config, mode):
         parsed = json.loads(raw, object_pairs_hook=unique_object)
         if not isinstance(parsed, dict):
             raise ValueError
-        updated = merge(parsed, generated)
+        updated = merge(parsed, generated, profile["program_accounts"])
     except SetupError as exc:
         status("WARNING", f"{exc} Merge {output} manually.", "      ")
         return None, False
     except (OSError, ValueError, TypeError, AttributeError):
         status("WARNING", f"Merge {output} manually. Preserve unrelated validator settings.", "      ")
         return None, False
-    if updated != parsed and confirm("Back up and merge the generated IPC and index settings into the file above?"):
+    prompt = "Back up and merge the generated IPC and index settings into the file above?"
+    if mode == "arber_program_index" and updated != parsed:
+        kept = len(updated.get("program_accounts", []))
+        removed = len(parsed.get("program_accounts", [])) - kept
+        print(f"      Matching image rules replaced by compact settings: {removed}. Explicit rules retained: {kept}.")
+        prompt = "Back up the file and apply the compact Arber index and IPC settings?"
+    if updated != parsed and confirm(prompt):
         fd, backup = tempfile.mkstemp(prefix=config.name + ".before-arber-", dir=config.parent)
         with os.fdopen(fd, "wb") as saved:
             saved.write(raw)
@@ -456,30 +514,46 @@ def service_status():
     return live
 
 
+def check_coverage(profile):
+    # The validator may still be using its previous configuration. Query the
+    # loaded rules even when the file on disk looks correct.
+    rules = [{key: value for key, value in rule.items() if key != "protected"}
+             for rule in profile["program_accounts"]]
+    try:
+        covered = rpc("getVaultMevProgramAccountsStatus", [rules])["covered"]
+    except FAILURES as exc:
+        raise SetupError("Check getVaultMevProgramAccountsStatus, the local RPC and --full-rpc-api.") from exc
+    if not rules or not isinstance(covered, list) or len(covered) != len(rules) or not all(
+            isinstance(value, bool) for value in covered):
+        raise SetupError("Invalid Vault index status. Check the validator version and RPC response.")
+    if not all(covered):
+        raise SetupError(f"Only {sum(covered)}/{len(rules)} queries covered. Rerun ./arber init, review "
+                         "the trading payer and index settings, then restart the validator during maintenance.")
+    return len(rules)
+
+
 def ready_for_setup(profile):
     try:
-        if rpc("getHealth") != "ok":
-            return False
-        rules = [{key: value for key, value in rule.items() if key != "protected"}
-                 for rule in profile["program_accounts"]]
-        coverage = rpc("getVaultMevProgramAccountsStatus", [rules])["covered"]
-        return bool(rules) and len(coverage) == len(rules) and all(value is True for value in coverage)
+        return rpc("getHealth") == "ok" and check_coverage(profile) > 0
     except FAILURES:
         return False
 
 
-def wait_for_service(record, process, changed, profile):
+def wait_for_service(record, process, changed, profile, require_compact=False):
     # A running service may still report the old settings after a successful disk edit.
     while True:
         live = service_status()
         if live.get("priorityFeeWallet") and live["priorityFeeWallet"] != record["payment"]:
             raise SetupError("Loaded signer changed. Reconcile the validator settings before continuing.")
-        if (not changed or not process or not process.exists()) and service_matches(live, record["payment"]):
+        older = require_compact and live.get("indexConfig") == "program_accounts"
+        if not older and (not changed or not process or not process.exists()) and service_matches(live, record["payment"]):
             if ready_for_setup(profile):
                 status("OK", "Validator v11, payment signer, program, RPC health and index coverage verified.", "      ")
                 return
         status("WARNING", "Validator changes pending. No SOL sent.", "      ")
-        if service_matches(live, record["payment"]) and not changed:
+        if older:
+            print("      Restart during maintenance with a binary that supports arber_program_index.")
+        elif service_matches(live, record["payment"]) and not changed:
             print("      Check RPC health, wait for catch-up and verify the generated discovery rules.")
         else:
             print("      Check the settings above. Restart the validator during maintenance and wait for catch-up.")
@@ -534,15 +608,22 @@ def funding_guide(record):
             raise SetupError("Funding pending. Rerun ./arber init after funding the trading wallet.")
 
 
+def image_profile(image, payer):
+    profile = invoke(image, payer, "profile")
+    if profile["payer"] != payer or profile["program"] != PROGRAM or profile["protocol"] != 11:
+        raise SetupError("Unexpected settlement program, payer or protocol. Check the release.")
+    if not profile["program_accounts"]:
+        raise SetupError("Empty discovery profile. Check the installed image.")
+    return profile
+
+
 def prepare(image, data, migrating=False, running=False, *, stage_only=False):
     original = data
     config, signer, process = launch()
     live = service_status()
-    mode = live.get("indexConfig") or os.environ.get("ARBER_VALIDATOR_INDEX_CONFIG", "program_accounts")
+    mode = index_mode(live)
     payer = trading_payer(data, migrating)
-    profile = invoke(image, payer, "profile")
-    if profile["payer"] != payer or profile["program"] != PROGRAM or profile["protocol"] != 11:
-        raise SetupError("Unexpected settlement program, payer or protocol. Check the release.")
+    profile = image_profile(image, payer)
     record = keypair(payer, data, signer, live.get("priorityFeeWallet"))
     status("OK", "Payment public address " + record["payment"], "      ")
     data = setting(data, PAYMENT, record["payment"])
@@ -572,12 +653,14 @@ def prepare(image, data, migrating=False, running=False, *, stage_only=False):
                          "After restart and catch-up, rerun ./arber upgrade.")
     if not target and not (service_matches(live, record["payment"]) and ready_for_setup(profile)):
         raise SetupError("No SOL sent. Finish validator configuration and retry.")
+    require_compact = bool(target) and mode == "arber_program_index"
     if migrating:
-        if changed or not service_matches(live, record["payment"]):
+        if (changed or not service_matches(live, record["payment"])
+                or (require_compact and live.get("indexConfig") == "program_accounts")):
             raise SetupError("No SOL sent. Upgrade the validator, apply the signer and program above, and restart. "
                              "The local getVaultMevStatus must confirm the v11 settings before migration.")
     else:
-        wait_for_service(record, process, changed, profile)
+        wait_for_service(record, process, changed, profile, require_compact=require_compact)
     while True:
         genesis = funding_guide(record) if not migrating else None
         try:
@@ -612,11 +695,14 @@ def preflight(image, data):
 def main(action, image):
     try:
         if schema(image) == 1:
-            if action == "stage":
+            if action in ("stage", "coverage"):
                 raise SetupError("This image cannot prepare Vault v11 settings. Follow the upgrade guide.")
             return 0
         data = ENV.read_bytes()
-        if action in ("init", "stage"):
+        if action == "coverage":
+            count = check_coverage(image_profile(image, public_key(PAYER)))
+            print(f"All {count} image queries covered by the running validator")
+        elif action in ("init", "stage"):
             if any(item["state"] not in ("created", "exited") for item in containers(PROJECT)):
                 raise SetupError("Arber is active. Stop it before changing settlement settings.")
             prepare(image, data, stage_only=action == "stage")

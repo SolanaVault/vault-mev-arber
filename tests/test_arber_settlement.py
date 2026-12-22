@@ -196,8 +196,107 @@ class SettlementTests(unittest.TestCase):
         generated = json.loads((setup.NODE / "vault-mev.generated.json").read_bytes())
         self.assertEqual(generated["arber_program_index"], dict(enabled=True, payer=PAYER))
         self.assertNotIn("program_accounts", generated)
+        self.assertEqual(setup.merge({"program_accounts": []}, generated), generated)
+
+    def test_selects_target_format_for_new_and_older_validators(self):
+        older = dict(indexConfig="program_accounts")
+        current = dict(indexConfig="arber_program_index")
+        self.assertEqual(setup.index_mode(current), "arber_program_index")
+        self.assertEqual(setup.index_mode({}), "arber_program_index")
+        self.ask.assert_not_called()
+        self.assertEqual(setup.index_mode(older), "arber_program_index")
+        self.ask.return_value = False
+        self.assertEqual(setup.index_mode(older), "program_accounts")
+        with patch.dict(os.environ, ARBER_VALIDATOR_INDEX_CONFIG="arber_program_index"):
+            self.assertEqual(setup.index_mode(older), "arber_program_index")
+        with patch.dict(os.environ, ARBER_VALIDATOR_INDEX_CONFIG="program_accounts"):
+            self.assertEqual(setup.index_mode(current), "program_accounts")
         with self.assertRaises(setup.SetupError):
-            setup.merge({"program_accounts": []}, generated)
+            setup.index_mode(dict(indexConfig="unknown"))
+
+    def test_index_groups_follow_image_queries_and_preserve_optional_groups(self):
+        kamino = dict(program="KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD")
+        marginfi = dict(program="MFv2hWf31Z9kbCa1snEPYctwafyhdvnV7FZnsebVacA")
+        profile = dict(PROFILE, program_accounts=[kamino, marginfi])
+        index = setup.compact_index(profile)
+        self.assertEqual(index, dict(enabled=True, payer=PAYER, liquidation=dict(kamino=True, marginfi=True)))
+        existing = dict(arber_program_index=dict(enabled=True, payer=PAYER, global_alts=False,
+                                                 liquidation=dict(save=True)))
+        path = Path.cwd() / "vault.json"
+        path.write_bytes(setup.encode(existing))
+        setup.configure(profile, self.record, path, "arber_program_index")
+        updated = json.loads(path.read_bytes())["arber_program_index"]
+        self.assertEqual(updated["liquidation"], dict(save=True, kamino=True, marginfi=True))
+        self.assertFalse(updated["global_alts"])
+
+    def test_migrates_generated_rules_once_and_keeps_custom_rules_verbatim(self):
+        path = setup.NODE / "vault-mev.generated.json"
+        rule = PROFILE["program_accounts"][0]
+        custom = [dict(rule, protected=False), dict(rule, data_size=32), dict(program=PAYER)]
+        original = setup.encode(dict(metrics_port=9463, program_accounts=[rule, *custom]))
+        path.write_bytes(original)
+        self.ask.return_value = False
+        self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (None, False))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(list(path.parent.glob("*.before-arber-*")))
+        self.ask.return_value = True
+        self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (path, True))
+        self.assertIn("compact settings: 1. Explicit rules retained: 3", self.output.getvalue())
+        updated = json.loads(path.read_bytes())
+        self.assertEqual(updated["program_accounts"], custom)
+        self.assertEqual(updated["metrics_port"], 9463)
+        self.assertEqual(updated["arber_program_index"], dict(enabled=True, payer=PAYER))
+        self.ask.reset_mock()
+        self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (path, False))
+        self.ask.assert_not_called()
+        self.assertEqual([f.read_bytes() for f in path.parent.glob("*.before-arber-*")], [original])
+
+    def test_manually_disabled_groups_keep_explicit_coverage(self):
+        existing = dict(arber_program_index=dict(enabled=True, payer=PAYER, global_alts=False),
+                        program_accounts=PROFILE["program_accounts"])
+        path = Path.cwd() / "vault.json"
+        path.write_bytes(setup.encode(existing))
+        setup.configure(PROFILE, self.record, path, "arber_program_index")
+        updated = json.loads(path.read_bytes())
+        self.assertEqual(updated["program_accounts"], existing["program_accounts"])
+        self.assertEqual(updated["arber_program_index"], existing["arber_program_index"])
+
+    def test_previous_validator_coverage_does_not_confirm_a_staged_compact_upgrade(self):
+        self.ask.return_value = False
+        with patch.object(setup, "service_status", return_value=dict(LIVE, indexConfig="program_accounts")), \
+                patch.object(setup, "ready_for_setup", return_value=True) as ready:
+            with self.assertRaisesRegex(setup.SetupError, "paused"):
+                setup.wait_for_service(self.record, None, False, PROFILE, require_compact=True)
+            ready.assert_not_called()
+        self.assertIn("supports arber_program_index", self.output.getvalue())
+
+    def test_conflicts_leave_validator_file_untouched(self):
+        path = Path.cwd() / "validator.json"
+        for existing in (dict(arber_program_index=dict(enabled=True, payer=PAY)),
+                         dict(arber_program_index=dict(enabled=True, max_keys={})),
+                         dict(program_accounts=[dict(program=CLEANUP, partition_pubkey_offset=50)]),
+                         dict(program_accounts=None)):
+            path.write_bytes(setup.encode(existing))
+            self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (None, False))
+            self.assertEqual(path.read_bytes(), setup.encode(existing))
+        self.ask.assert_not_called()
+
+    def test_doctor_checks_actual_coverage_without_a_funded_payment_key(self):
+        with patch.object(setup, "schema", return_value=2), \
+                patch.object(setup, "public_key", return_value=PAYER), \
+                patch.object(setup, "invoke", return_value=PROFILE) as image, \
+                patch.object(setup, "rpc", return_value={"covered": [True]}) as rpc:
+            self.assertEqual(setup.main("coverage", "id"), 0)
+            image.assert_called_once_with("id", PAYER, "profile")
+            rpc.assert_called_once_with("getVaultMevProgramAccountsStatus",
+                                        [[dict(program=CLEANUP, partition_pubkey_offset=None)]])
+            for bad in ([False], [True, True], [], [1], None):
+                rpc.return_value = {"covered": bad}
+                self.assertEqual(setup.main("coverage", "id"), 1)
+            self.assertIn("Only 0/1 queries covered", self.output.getvalue())
+            rpc.side_effect = KeyError("result")
+            self.assertEqual(setup.main("coverage", "id"), 1)
+            self.assertIn("--full-rpc-api", self.output.getvalue())
 
     def test_payer_generation_never_replaces_a_missing_recorded_key(self):
         setup.PAYER.unlink()

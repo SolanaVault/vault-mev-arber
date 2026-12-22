@@ -275,7 +275,9 @@ It offers to back up and merge existing JSON, preserving unrelated settings.
 For a new service it generates `node/vault-mev.generated.json`.
 
 If the validator does not report the expected payment signer and settlement
-program, setup also offers to configure the launcher.
+program, setup also offers to configure the launcher. See
+[migrating an existing discovery index](#migrate-an-existing-discovery-index)
+if your configuration already contains a long list of rules.
 
 - **Direct systemd service.** For a matching validator user, main PID and
   simple launch command, approve using sudo to install
@@ -406,7 +408,8 @@ with `ARBER_VALIDATOR_PID=12345 ./arber doctor`, replacing `12345` with its PID.
 | --- | --- |
 | Effective UID and launch flags in Linux `/proc` | Check the validator service or launcher. Match its user to Arber and verify the absolute config path. |
 | File passed to `--vault-mev-config` | Merge the generated IPC and index settings. Keep other validator settings. |
-| Vault settlement and index | Check the loaded v11 signer and program, reserve, payer snapshot, WSOL account, unwrap simulation and query coverage. Apply validator changes and restart before retrying. |
+| Live Vault index coverage | Checks every query exported by the installed image against `getVaultMevProgramAccountsStatus`, even before payment setup is complete. For gaps, check the trading payer, merge settings with `./arber init` and restart the validator during maintenance. |
+| Vault settlement | Check the loaded v11 signer and program, reserve, payer snapshot, WSOL account and unwrap simulation. |
 | Control and account sockets | Run `./arber init` for missing directories. If the socket is outside the mount despite the correct `ipc_control_path`, upgrade the validator. Check for another bot and review startup logs for missing listeners. |
 | RPC `getHealth` and a WebSocket handshake | Check the RPC flags above. If the validator is catching up, wait and rerun `./arber doctor`. |
 
@@ -470,6 +473,51 @@ Errors return exit code 1. Warnings alone return 0, including during startup
 or after a clean stop. For a strict readiness check use `/readyz` as shown above.
 Use `./arber doctor` for installation checks before starting.
 
+## Migrate an existing discovery index
+
+A validator with `arber_program_index` support can still load your existing
+`program_accounts` array. Migration is optional. No Docker image change is
+needed. The compact settings use the **trading payer public key**. For
+v0.3.13 the generated block looks like this.
+
+```json
+{
+  "arber_program_index": {
+    "enabled": true,
+    "payer": "<TRADING_PAYER_PUBLIC_KEY>",
+    "liquidation": { "kamino": true, "marginfi": true }
+  }
+}
+```
+
+The example shows only the index. Keep the existing IPC and other settings.
+The image requires 29 discovery queries, including four for Kamino and
+Marginfi. These switches only enable the required indexes. They do not
+enable trading strategies.
+
+1. Prepare a validator binary that supports the compact format. Stop Arber
+   with `./arber stop` if it is running. Leave the validator running.
+2. Run `./arber init` from the existing checkout. If the running validator
+   reports `program_accounts`, answer yes to prepare for the upgraded binary
+   or no to keep explicit rules. When RPC cannot report a format, setup
+   proposes compact settings and warns you to check the next binary.
+3. Review the target path and counts. Approving the merge saves a
+   `vault-mev.json.before-arber-*` backup beside the file and replaces only
+   rules matching the installed image exactly. Additional rules stay in
+   `program_accounts`. If you manually disabled a default index group,
+   the installer keeps the explicit list to preserve coverage. JSON5,
+   conflicting partitions or a different compact payer require manual review.
+   Declining the merge leaves the file unchanged.
+4. During maintenance start the compatible validator with the updated
+   config. After catch-up, resume `./arber init` and run `./arber doctor`.
+   Confirm all queries are covered before using `./arber start`.
+
+To explicitly target the **next** validator while the old one is running,
+use `ARBER_VALIDATOR_INDEX_CONFIG=arber_program_index ./arber init`. For an
+older binary, use `ARBER_VALIDATOR_INDEX_CONFIG=program_accounts ./arber init`
+before migrating. Older validators reject the compact field. To roll back,
+restore the saved explicit configuration before starting the old binary.
+
 ## Migrate from v0.3.12
 
 Plan a validator maintenance window. Back up `node/` and your validator
@@ -482,8 +530,9 @@ configuration securely. Keep the old image and validator binary for recovery.
    settings, then exits with instructions. This pause is expected. The
    running container and installed image pin stay in place. No SOL is sent.
 3. Run `./arber stop`. Update the validator to a v11 build supporting
-   `getVaultMevStatus`. Apply the printed signer, program and generated index
-   settings as described above. Restart the validator and wait for catch-up.
+   `getVaultMevStatus` and the selected index format. Apply the printed
+   signer, program and generated index settings as described above.
+   Restart the validator and wait for catch-up.
 4. Rerun `./arber upgrade` while stopped. Review the setup simulation and
    approve any missing accounts. Only after preflight passes does upgrade
    add the payment public address, change the image and save its ID.
