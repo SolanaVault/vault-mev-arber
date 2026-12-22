@@ -9,6 +9,22 @@ leader's priority fee in a second transaction. Setup can send one account
 setup transaction after your explicit approval. It never starts trading.
 Already running v0.3.12? Follow [the migration steps](#migrate-from-v0312).
 
+## Quickstart
+
+For a new installation, run the commands on your Linux AMD64 validator host
+as the **validator user**.
+
+1. Make sure your validator uses a Vault MEV v11 branch of
+   [SolanaVault/jito-solana](https://github.com/SolanaVault/jito-solana),
+   such as [`vault/v4.5.1-jito`](https://github.com/SolanaVault/jito-solana/tree/vault/v4.5.1-jito).
+2. Install [Docker Engine](https://docs.docker.com/engine/install/) with Docker Compose v2 or newer.
+3. Clone this repository with `git clone https://github.com/SolanaVault/vault-mev-arber.git`.
+4. Run `cd vault-mev-arber`.
+5. Run `./arber init` and follow the prompts.
+
+A missing payer warning is expected on the first run. Follow the
+[wallet setup steps](#1-install-the-release), then rerun `./arber init --skip-cpu`.
+
 ## Before you start
 
 - Use a Linux AMD64 host with Docker Engine, Docker Compose v2 or newer, Bash, curl,
