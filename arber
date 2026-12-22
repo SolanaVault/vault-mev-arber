@@ -22,9 +22,12 @@ status() {
     fi
     printf '  %s\n' "$*"
 }
+step_line() {
+    printf '  %02d  %-44s ' "$step_number" "$* ..."
+}
 step() {
     step_number=$((step_number + 1))
-    printf '  %02d  %-44s ' "$step_number" "$* ..."
+    step_line "$@"
 }
 ok() { status OK "$*"; }
 warning() {
@@ -138,14 +141,45 @@ release_image() {
     load_archive
 }
 
+archive_progress() {
+    # curl redraws its meter with carriage returns. Only render the percentage,
+    # never raw diagnostics or redirect URLs. No content length means no percentage.
+    local frame bar='################' filled spinner='|/-\' tick=0
+    while IFS= read -r -d $'\r' frame || [[ -n $frame ]]; do
+        [[ -n $frame ]] || continue
+        printf '\r'
+        step_line "$1"
+        if [[ $frame =~ ([0-9]{1,3})([.][0-9]+)?% ]]; then
+            filled=$((10#${BASH_REMATCH[1]} * ${#bar} / 100))
+            printf '[%-16s] %6s' "${bar:0:filled}" "${BASH_REMATCH[0]}"
+        else
+            printf '[%s]' "${spinner:tick:1}"
+            tick=$(((tick + 1) % 4))
+        fi
+        printf '\033[K'
+    done
+}
+
+download_archive() {
+    local result=0
+    local args=(--max-time 1800 -o "$scratch/arber.tar" "$url/arber.tar")
+    if [[ -t 1 && ${TERM:-} != dumb ]]; then
+        LC_ALL=C fetch --no-silent --progress-bar "${args[@]}" 2>&1 | archive_progress "$1" || result=$?
+        printf '\r\033[K'
+        step_line "$1"
+        return "$result"
+    fi
+    fetch "${args[@]}"
+}
+
 load_archive() {
-    local expected actual loaded
-    step "Downloading Docker archive"
+    local expected actual loaded label="Downloading Docker archive"
+    step "$label"
     command -v sha256sum >/dev/null || fail "Install coreutils for sha256sum and rerun ./arber $command_name."
     expected=$(fetch --max-time 60 "$url/arber.tar.sha256") ||
         fail "Cannot fetch the checksum. Verify $releases/tag/$tag and check GitHub access."
     [[ $expected =~ ^[0-9a-f]{64}\ \ arber\.tar$ ]] || fail "Invalid checksum file. Verify the release before retrying."
-    fetch --max-time 1800 -o "$scratch/arber.tar" "$url/arber.tar" ||
+    download_archive "$label" ||
         fail "Check network access and free disk space, then retry ./arber $command_name."
     ok "arber.tar"
     step "Verifying archive checksum"

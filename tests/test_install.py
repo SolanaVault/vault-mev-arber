@@ -44,6 +44,11 @@ class InstallTests(unittest.TestCase):
                 "$base/latest") echo "${LATEST_URL:-$base/tag/v1.2.3}" ;;
                 "$base/download/v1.2.3/arber.tar.sha256") echo "$CHECKSUM" ;;
                 "$base/download/v1.2.3/arber.tar")
+                    if [[ $* == *"--no-silent --progress-bar"* ]]; then
+                        printf '\r#-#-#\r########        50.0%%\r' >&2
+                        if [[ -n ${DOWNLOAD_FAIL:-} ]]; then echo "sensitive" >&2; exit 28; fi
+                        printf '################ 100.0%%\n' >&2
+                    fi
                     while [[ $1 != -o ]]; do shift; done
                     printf archive > "$2" ;;
                 "$base/download/v1.2.3/image.txt") echo "$REFERENCE" ;;
@@ -391,6 +396,7 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
     def test_upgrade_running_registry_installation(self):
         self.upgrade_fixture("ghcr.io/solanavault/vault-mev-arber@sha256:" + "c" * 64)
         calls = self.cli("upgrade", STATE="running", terminal=True)
+        self.assertIn("[########        ]  50.0%", self.output)
         self.assertIn("\033[32mOK\033[0m  Running and healthy", self.output)
         self.assertEqual((self.root / "live").read_bytes(), self.new_id)
         self.assertEqual(calls.count(" up -d"), 1)
@@ -586,6 +592,32 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertNotIn("sudo ", self.cli("init", ok=False))
         self.assertEqual(env.read_text(), original)
         self.assertFalse(self.rule.exists())
+
+    def test_download_progress_is_inline_and_archive_only(self):
+        calls = self.cli("init", "--skip-ipc", "--skip-cpu", terminal=True)
+        self.assertEqual(calls.count("--progress-bar"), 1)
+        self.assertIn("[|]", self.output)
+        self.assertRegex(self.output, r"05  Downloading Docker archive \.\.\. +\[######## {8}\] +50\.0%")
+        self.assertIn("[################] 100.0%", self.output)
+        self.assertRegex(self.output, r"\r\033\[K  05  Downloading Docker archive \.\.\. +\033\[32mOK\033\[0m  arber.tar\n"
+                                      r"  06  Verifying archive checksum")
+        self.assertEqual(calls.count("docker image load"), 1)
+
+    def test_download_progress_quiet_for_logs_and_dumb_terminals(self):
+        for terminal in (False, True):
+            calls = self.cli("init", ok=False, terminal=terminal, CHECKSUM="0" * 64 + "  arber.tar",
+                             TERM="dumb" if terminal else "xterm")
+            self.assertNotIn("--progress-bar", calls)
+            self.assertNotIn("\r", self.output)
+            self.assertIn("SHA-256 mismatch", self.output)
+
+    def test_partial_download_clears_meter_and_never_loads(self):
+        calls = self.cli("init", terminal=True, ok=False, DOWNLOAD_FAIL="1")
+        self.assertIn("50.0%", self.output)
+        self.assertNotIn("sensitive", self.output)
+        self.assertRegex(self.output, r"\r\033\[K  05  Downloading Docker archive \.\.\. +\033\[31mERROR")
+        self.assertNotIn("docker image load", calls)
+        self.assertFalse((self.root / "node").exists())
 
     def test_bad_checksum_never_loads(self):
         for checksum in ("0" * 64 + "  arber.tar", self.checksum + "\nextra", "invalid"):
