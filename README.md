@@ -24,12 +24,6 @@ If `./arber init` finds a supported shell script that launches your validator,
 it offers to back it up and add the settings below. If detection fails, enter
 the script’s absolute path when prompted or add the settings manually.
 
-Set this variable before the validator command.
-
-```sh
-export VAULT_MEV_PROGRAM_ID=B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE
-```
-
 Append any missing flags to that command using the **absolute paths printed by `init`**.
 
 ```text
@@ -65,6 +59,28 @@ To change `ARBER_MAX_POOLS` or `ARBER_ATA_CLEANER_DESTINATION_WALLET`, edit `nod
 
 <details>
 <summary>Manual socket setup, older installations and recovery</summary>
+
+**Validator setup paused.** Check the settings loaded by the running validator.
+
+```sh
+curl -sS http://127.0.0.1:8899 -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"getVaultMevStatus","params":[]}'
+```
+
+The validator has a built-in settlement program. If `settlementProgram` is null
+or differs from `B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE`, rebuild
+and install the latest [SolanaVault validator](https://github.com/SolanaVault/jito-solana/tree/vault/v4.5.1-jito).
+Keep your existing config and keys. If `priorityFeeWallet` is null, check
+`--vault-mev-priority-fee-keypair`. Restart the validator manually during
+maintenance, wait for catch-up and rerun `./arber init`.
+
+**Older validators.** If the target binary only accepts explicit index rules,
+use `ARBER_VALIDATOR_INDEX_CONFIG=program_accounts ./arber init` before migrating.
+When preparing for an upgrade, choose the compact `arber_program_index` format.
+
+**CPU placement unchanged.** Setup can continue when the validator can use
+every CPU. Run `./arber cpus` to review placement. The installer leaves
+validator affinity unchanged.
 
 **Socket directories.** If ownership or permissions differ, `./arber init` offers
 to fix the directories and boot rule with `sudo`. It leaves live sockets untouched.

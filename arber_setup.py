@@ -55,8 +55,8 @@ def recommend(siblings, cache, eligible, reserved):
              if i == min(threads) and max(threads) < WORKER_LIMIT
              and threads <= eligible and threads.isdisjoint(reserved)]
     if len(cores) < 3:
-        raise ValueError(f"Found {len(cores)} usable whole cores. Automatic placement needs at least three.\n"
-                         "      No CPU changes. Review ./arber cpus before choosing manual settings in node/.env.")
+        raise ValueError(f"Automatic placement needs at least three separate cores. Found {len(cores)}.\n"
+                         "      CPU settings unchanged. Setup can continue. See ./arber cpus.")
     if len(cores) > 3 and 0 in cores:
         cores.remove(0)  # Leave the boot core for host work when possible.
 
@@ -82,27 +82,21 @@ def recommend(siblings, cache, eligible, reserved):
 
 
 def inspect_host(show=True):
-    online, siblings, cache, rows = topology(SYS, strict=True)
+    online, siblings, cache, _ = topology(SYS, strict=True)
     eligible = online & os.sched_getaffinity(0)
     for name in ("isolated", "nohz_full"):
         value = read(SYS / name)
         if value and value != "(null)":
             eligible -= cpu_list(value, name, HOST_LIMIT)
-    if show:
-        status("OK", f"{len(rows)} cores, {len(online)} logical CPUs, {len(set(cache.values()))} L3 groups reported")
-        substep("Checking validator thread affinity")
     masks = validator_masks(PROC, os.environ.get("ARBER_VALIDATOR_PID"))
-    if show:
-        status("OK", " | ".join(f"PID {pid} allows {ranges(mask)}" for pid, mask in masks.items()))
-        substep("Selecting separate physical cores")
-    plan = recommend(siblings, cache, eligible, set().union(*masks.values()))
+    reserved = set().union(*masks.values())
+    if online <= reserved:
+        raise ValueError(f"Validator can use all {len(online)} CPUs. Placement unchanged. See ./arber cpus.")
+    plan = recommend(siblings, cache, eligible, reserved)
     if show:
         status("OK", f"Proposed Docker CPUs {plan[ALLOWED]}")
         if len(cache) < len(online):
             status("WARNING", "L3 topology incomplete. Review cache placement with ./arber cpus.", "      ")
-        print(f"        General threads    {plan[APP]}")
-        print(f"        Quote workers      {plan[QUOTE]}  ({plan[WORKERS]} workers)")
-        print(f"        Account updates    {plan[UPDATE]}  (dedicated core)")
     return plan, masks
 
 
@@ -203,6 +197,7 @@ def configure(yes, *, doctor=False):
         return unchanged
     if (NODE / "client-config.example.json").exists():
         raise ValueError("File-based release. Review any extra worker pins with ./arber cpus and set CPU masks manually.")
+    print(f"      General {plan[APP]}   Quotes {plan[QUOTE]} ({plan[WORKERS]} workers)   Updates {plan[UPDATE]}")
     if found:
         print("      Current Arber settings")
         for key, value in found.items():

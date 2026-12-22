@@ -14,13 +14,12 @@ from arber_validator import option, read_file
 
 CONFIG = "--vault-mev-config"
 SIGNER = "--vault-mev-priority-fee-keypair"
-PROGRAM_VAR = "VAULT_MEV_PROGRAM_ID"
 VALIDATORS = {"agave-validator", "solana-validator"}
 SYSTEM = Path("/etc/systemd/system")
 UNIT = r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service"
 # Literal executable paths, optionally prefixed by taskset. Never evaluate shell text.
 PREFIX = r"(?:(?:/[\w./-]+/)?taskset\s+(?:-c\s+)?[\da-fA-Fx,-]+\s+)?"
-COMMAND = re.compile(r"(?m)^(?P<indent>[ \t]*)(?:exec[ \t]+)?" + PREFIX +
+COMMAND = re.compile(r"(?m)^[ \t]*(?:exec[ \t]+)?" + PREFIX +
                      r"(?:/[\w./-]+/)?(?:agave|solana)-validator(?=[ \t\\\n]|$)")
 
 
@@ -90,7 +89,7 @@ def additions(args, config, signer):
     return extra
 
 
-def patch_script(text, config, signer, program):
+def patch_script(text, config, signer):
     matches = list(COMMAND.finditer(text))
     if len(matches) != 1:
         raise ValueError
@@ -104,36 +103,35 @@ def patch_script(text, config, signer, program):
     if any(item in ("--", "run") for item in args):
         raise ValueError
     extra = additions(args, config, signer)
-    expected = "export " + PROGRAM_VAR + "=" + program
-    assignment = re.compile(r"(?m)^[ \t]*(?:export[ \t]+)?" + PROGRAM_VAR + r"=[a-zA-Z0-9]*[ \t]*$")
-    existing = list(assignment.finditer(text))
-    if len(existing) != text.count(PROGRAM_VAR + "=") or len(existing) > 1:
-        raise ValueError
-    if existing and existing[0].start() >= match.start():
-        raise ValueError
-    prefix = text[:match.start()]
-    if existing:
-        prefix = assignment.sub(expected, prefix)
-    else:
-        prefix += match["indent"] + expected + "\n"
-    add = " " + shlex.join(extra) if extra else ""
-    return prefix + match[0] + add + text[match.end():]
+    if not extra:
+        return text
+    return text[:match.end()] + " " + shlex.join(extra) + text[match.end():]
 
 
-def update_script(path, config, signer, program, confirm):
+class LauncherError(ValueError):
+    """A safe, actionable reason to leave a script untouched."""
+
+
+def update_script(path, config, signer, confirm):
+    if not path.is_absolute():
+        raise LauncherError("Use the absolute path to the validator script.")
     info = path.lstat()
-    if (not path.is_absolute() or info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1 or info.st_mode & 0o7022):
-        raise ValueError
+    if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise LauncherError("Use a regular script owned by the validator user without symlinks or hard links.")
+    if info.st_mode & 0o7022:
+        raise LauncherError(f"Script mode {stat.S_IMODE(info.st_mode):04o} prevents automatic editing. Edit it manually.")
     original = read_file(path)
     text = original.decode()
     if not re.match(r"^#![ \t]*(?:/bin/|/usr/bin/(?:env +)?)(?:ba)?sh(?:[ \t]|\n)", text):
-        raise ValueError
-    replacement = patch_script(text, config, signer, program).encode()
+        raise LauncherError("Automatic edits need a script starting with a Bash or sh shebang.")
+    try:
+        replacement = patch_script(text, config, signer).encode()
+    except ValueError as exc:
+        raise LauncherError("Check for dynamic arguments, multiple commands or conflicting flags.") from exc
     if replacement == original:
         status("OK", "Launcher already has the requested settings.", "      ")
         return False
-    if not confirm(f"Back up and configure Vault and local RPC in {ascii(str(path))}?"):
+    if not confirm(f"Back up {ascii(str(path))} and add missing Vault or RPC flags?"):
         return False
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         staged = Path(tmp) / "launcher"
@@ -151,7 +149,7 @@ def update_script(path, config, signer, program, confirm):
     return True
 
 
-def drop_in(command, args, config, signer, program):
+def drop_in(command, args, config, signer):
     # A reset of ExecStart must retain the exact original invocation, including
     # CPU placement. Do not copy expanded environment, credentials or shell code.
     if not re.fullmatch(r"[/a-zA-Z0-9_.,=:@+ \t-]+", command):
@@ -165,20 +163,21 @@ def drop_in(command, args, config, signer, program):
     extra = additions(parts, config, signer)
     if not all(re.fullmatch(r"[/a-zA-Z0-9_.@+-]+", field) for field in extra):
         raise ValueError
-    text = "[Service]\nEnvironment=" + PROGRAM_VAR + "=" + program + "\n"
-    if extra:
-        text += "ExecStart=\nExecStart=" + command + " " + " ".join(extra) + "\n"
-    return text
+    if not extra:
+        return None
+    return "[Service]\nExecStart=\nExecStart=" + command + " " + " ".join(extra) + "\n"
 
 
-def install_override(process, info, command, config, signer, program, confirm):
+def install_override(process, info, command, config, signer, confirm):
     unit, fragment, overrides = info
     dest = SYSTEM / (unit + ".d") / "90-arber.conf"
     if dest.exists() or dest.is_symlink():
         status("WARNING", f"Existing {dest} kept. Check its settings before restarting.", "      ")
         return False
     args = os.fsdecode(read_file(process / "cmdline")).rstrip("\0").split("\0")
-    content = drop_in(command, args, config, signer, program)
+    content = drop_in(command, args, config, signer)
+    if not content:
+        return False
     print("      This systemd drop-in keeps the current command and adds missing options.")
     print("      Review it when changing the base service command in the future.")
     if not confirm(f"Use sudo to add {dest} for Vault and local RPC and reload systemd? No restart."):
@@ -195,7 +194,7 @@ def install_override(process, info, command, config, signer, program, confirm):
     return True
 
 
-def configure(process, config, signer, program, confirm):
+def configure(process, config, signer, confirm):
     """Offer an edit only for an unambiguous launcher. Never print its contents."""
     try:
         path = os.environ.get("ARBER_VALIDATOR_LAUNCHER")
@@ -204,7 +203,7 @@ def configure(process, config, signer, program, confirm):
             if info:
                 command = start_command(*info[1:])
                 if COMMAND.match(command):
-                    return install_override(process, info, command, config, signer, program, confirm)
+                    return install_override(process, info, command, config, signer, confirm)
                 parts = shlex.split(command)
                 if len(parts) == 1:
                     path = parts[0]
@@ -213,7 +212,9 @@ def configure(process, config, signer, program, confirm):
         if not path and sys.stdin.isatty():
             path = input("      Absolute validator launch script path (Enter for manual setup) ").strip()
         if path:
-            return update_script(Path(path), config, signer, program, confirm)
+            return update_script(Path(path), config, signer, confirm)
+    except LauncherError as exc:
+        status("WARNING", str(exc), "      ")
     except (OSError, EOFError, ValueError, KeyError, subprocess.SubprocessError):
-        status("WARNING", "Could not safely configure the launcher. Check the service and permissions.", "      ")
+        status("WARNING", "Check service access or set ARBER_VALIDATOR_LAUNCHER to the absolute script path.", "      ")
     return False

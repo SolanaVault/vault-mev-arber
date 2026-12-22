@@ -278,6 +278,8 @@ class InstallTests(unittest.TestCase):
         stub = """
 def launch():
     config = os.environ.get("TEST_VAULT_CONFIG")
+    if os.environ.get("TEST_MISSING_PROGRAM"):
+        return (Path(config), KEY.absolute(), None)
     return (Path(config) if config else None, None, None)
 
 def rpc(method, params=()):
@@ -286,7 +288,8 @@ def rpc(method, params=()):
             if os.environ.get('TEST_VAULT_CONFIG'):
                 raise KeyError('result')  # Older validator lacks getVaultMevStatus.
             return dict(enabled=False)
-        return dict(enabled=True, protocolVersion=11, settlementProgram=PROGRAM,
+        return dict(enabled=True, protocolVersion=11, indexConfig="arber_program_index",
+                    settlementProgram=None if os.environ.get("TEST_MISSING_PROGRAM") else PROGRAM,
                     priorityFeeWallet=os.environ['TEST_PAYMENT'])
     if method == 'getHealth':
         return 'ok'
@@ -360,6 +363,7 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertEqual(calls.count("solana-keygen new"), 2)
         self.assertIn("--vault-mev-priority-fee-keypair", launcher.read_text())
         self.assertIn("taskset -c 1-3", launcher.read_text())
+        self.assertNotIn("VAULT_MEV_PROGRAM_ID", launcher.read_text())
         self.assertFalse((self.root / "funded").exists())
         (self.root / "restarted").touch()
         run("no")
@@ -372,14 +376,55 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertFalse((self.root / "funded").exists())
         run("yes")
         self.assertTrue((self.root / "funded").exists())
-        self.assertIn("Vault index covers all 1", self.output)
+        self.assertIn("Vault index coverage 1/1", self.output)
         self.assertIn("Setup finished", self.output)
         calls = run("no")
         self.assertIn("Setup finished", self.output)
+        for redundant in ("Payment public address", "Trading wallet", "Required validator settings",
+                          "Checking cleanup wallet setting", "Checking payer file access", "Trading balance",
+                          "Current payment balance", "Genesis", "Validator changes pending"):
+            self.assertNotIn(redundant, self.output)
         self.assertEqual(calls.count("solana-keygen new"), 2)
         self.assertNotIn("sudo ", calls)
         self.assertNotIn(" up -d", calls)
         self.assertEqual(calls.count("docker image load"), 1)
+
+    def test_init_with_both_flags_and_no_program_requests_validator_upgrade(self):
+        self.linux_host()
+        payer, payment, cleanup, launcher = self.paired_fixture()
+        self.cli("init", "--skip-cpu", "--yes")
+        node = self.root / "node"
+        env = node / ".env"
+        env.write_text(env.read_text().replace("ARBER_ATA_CLEANER_DESTINATION_WALLET=",
+                                               "ARBER_ATA_CLEANER_DESTINATION_WALLET=" + cleanup))
+        for key in (node / "keys/payer.json", node / "validator-keys/priority-fee.json"):
+            key.parent.mkdir(exist_ok=True)
+            key.write_text("fixture")
+            key.chmod(0o600)
+        (self.root / "restarted").touch()
+        config = self.root / "vault-mev.json"
+        config.write_text(json.dumps({
+            "ipc_control_path": "/run/arber-ipc/validator/control",
+            "get_account_socket": {"enabled": True, "socket_path": "/run/arber-ipc/validator/accounts.sock"},
+            "arber_program_index": {"enabled": True, "payer": payer},
+        }))
+        launcher.chmod(0o775)
+        calls = self.ipc_reply("yes", "no", TEST_PAYER=payer, TEST_PAYMENT=payment,
+                               TEST_VAULT_CONFIG=str(config), TEST_MISSING_PROGRAM="1",
+                               ARBER_VALIDATOR_LAUNCHER=str(launcher))
+        self.assertIn("No settlement program loaded", self.output)
+        self.assertEqual(self.output.count("Rebuild the validator"), 1)
+        self.assertIn("vault/v4.5.1-jito", self.output)
+        self.assertNotIn("VAULT_MEV_PROGRAM_ID", self.output)
+        self.assertEqual(self.output.count("manual restart"), 1)
+        self.assertEqual(self.output.count("Setup paused"), 1)
+        self.assertNotIn("0775", self.output)
+        self.assertNotIn("launcher", self.output.lower())
+        self.assertIn("No change yet", self.output)
+        self.assertNotIn("--vault-mev-", self.output)
+        self.assertNotIn("Setup finished", self.output)
+        self.assertNotIn("solana-keygen new", calls)
+        self.assertFalse((self.root / "funded").exists())
 
     def test_ipc_conflict_stages_config_for_old_validator_and_resumes(self):
         self.linux_host()
@@ -646,7 +691,7 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         (self.root / "run/arber-ipc/validator").mkdir(parents=True)
         calls = self.ipc_reply("yes", "no", OWNER="1000:988:700")
         self.assertIn("Ready now and at boot", self.output)
-        self.assertIn("Preparing Vault priority fee settlement", self.output)
+        self.assertIn("Checking installed image", self.output)
         self.assertNotIn("Prepare validator configuration only", self.output)
         self.assertIn("Generate a dedicated trading key", self.output)
         self.assertNotIn("solana-keygen new", calls)

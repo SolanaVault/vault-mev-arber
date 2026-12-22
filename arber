@@ -421,7 +421,7 @@ EOF
 
 setup_cpus() {
     local result
-    step "Checking CPU topology"
+    step "Checking CPU placement"
     if [[ $(uname -s) != Linux ]]; then
         warning "Linux required" "Run ./arber init on the Linux validator host to configure CPU placement."
         return
@@ -446,7 +446,7 @@ payer_readable() {
 }
 
 install_kit() {
-    local skip_ipc=false skip_cpu=false assume_yes=false pending=false cpu_flag=
+    local skip_ipc=false skip_cpu=false assume_yes=false cpu_flag=
     local settlement_action=init
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -470,48 +470,44 @@ install_kit() {
     if [[ $skip_ipc == false ]]; then setup_ipc; fi
     if [[ $skip_cpu == false && $settlement_action == init ]]; then setup_cpus "$cpu_flag"; fi
     if paired_install; then
-        pending=true
         if [[ $settlement_action == stage ]]; then
             step "Preparing validator configuration only"
         else
-            step "Preparing Vault priority fee settlement"
+            step "Checking installed image"
         fi
         verify_image 2>/dev/null || fail "Restore the image matching node/.image-id before setup."
-        ok "Protocol v11 required"
-        if python3 -B arber_settlement.py "$settlement_action" "$(<node/.image-id)"; then
-            pending=false
+        ok "Image verified"
+        if ! python3 -B arber_settlement.py "$settlement_action" "$(<node/.image-id)"; then
+            [[ $settlement_action != stage ]] || fail "Configuration incomplete. Rerun ./arber init."
+            printf '\nSetup paused. Resume with ./arber init.\n'
+            return
         fi
         if [[ $settlement_action == stage ]]; then
-            [[ $pending == false ]] || fail "Configuration incomplete. Review the steps above and rerun ./arber init."
             printf '\n'
             warning "Setup paused. Live sockets unchanged. No SOL sent or services restarted." \
                 "During maintenance, check the directories against node/arber-ipc.conf before starting the new validator."
             printf '      After restart and catch-up, rerun ./arber init and ./arber doctor.\n'
             return
         fi
-    fi
-    step "Checking cleanup wallet setting"
-    if [[ -f node/client-config.example.json ]]; then
-        warning "File-based release" "Review ata_cleaner_destination_wallet in node/client-config.json and run ./arber check."
-    elif grep -Eq '^ARBER_ATA_CLEANER_DESTINATION_WALLET=[1-9A-HJ-NP-Za-km-z]{32,44}$' node/.env; then
-        ok "Set. Validate with ./arber check"
     else
-        warning "Address missing or invalid" "Set ARBER_ATA_CLEANER_DESTINATION_WALLET in node/.env to your public destination address."
-    fi
-    step "Checking payer file access"
-    if payer_readable; then
-        ok "Readable"
-    else
-        warning "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
-    fi
-    if [[ $pending == true ]]; then
-        printf '\n'
-        warning "Setup paused. No services started." "Resolve the items above and resume with ./arber init."
-        return
+        # Older images do not validate these settings in the settlement helper.
+        step "Checking cleanup wallet setting"
+        if [[ -f node/client-config.example.json ]]; then
+            warning "File-based release" "Review ata_cleaner_destination_wallet in node/client-config.json and run ./arber check."
+        elif grep -Eq '^ARBER_ATA_CLEANER_DESTINATION_WALLET=[1-9A-HJ-NP-Za-km-z]{32,44}$' node/.env; then
+            ok "Set. Validate with ./arber check"
+        else
+            warning "Address missing or invalid" "Set ARBER_ATA_CLEANER_DESTINATION_WALLET in node/.env to your public destination address."
+        fi
+        step "Checking payer file access"
+        if payer_readable; then
+            ok "Readable"
+        else
+            warning "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
+        fi
     fi
     printf '\nSetup finished. No services started.\n'
-    printf 'Next, review node/.env, run ./arber check, then ./arber doctor.\n'
-    printf 'Only run ./arber start when ready for live trading.\n'
+    printf 'Run ./arber doctor before starting live trading with ./arber start.\n'
 }
 
 paired_install() {

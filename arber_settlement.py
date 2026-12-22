@@ -25,6 +25,7 @@ PAYMENT = "ARBER_VAULT_MEV_PRIORITY_FEE_WALLET"
 CLEANUP = "ARBER_ATA_CLEANER_DESTINATION_WALLET"
 ADDRESS = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
 PROGRAM = "B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE"
+PROGRAM_UPGRADE = "Rebuild the validator from SolanaVault/jito-solana branch vault/v4.5.1-jito."
 PROJECT = "vault-mev-arber"
 FAILURES = (EOFError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, http.client.HTTPException)
 
@@ -35,6 +36,10 @@ class SetupError(ValueError):
 
 class SettingsNeeded(SetupError):
     """Doctor can offer local configuration for this finding."""
+
+
+class SetupPaused(SetupError):
+    """The operator has seen the issue and chose to resume later."""
 
 
 class FundingNeeded(SetupError):
@@ -108,10 +113,25 @@ def rpc(method, params=()):
         connection.close()
 
 
+def service_issue(service, payment):
+    if not isinstance(service, dict) or not service:
+        return "Cannot read getVaultMevStatus on 127.0.0.1:8899. Check local RPC and --full-rpc-api."
+    if service.get("enabled") is not True:
+        return "Vault MEV is disabled. Start the validator with --vault-mev-config."
+    if service.get("protocolVersion") != 11:
+        return "The running validator needs a Vault MEV protocol v11 build."
+    if not service.get("priorityFeeWallet"):
+        return "No payment signer loaded. Check --vault-mev-priority-fee-keypair."
+    if service["priorityFeeWallet"] != payment:
+        return "Loaded signer changed. Reconcile the validator settings before continuing."
+    if service.get("settlementProgram") != PROGRAM:
+        problem = "Wrong settlement program loaded." if service.get("settlementProgram") else "No settlement program loaded."
+        return f"{problem}\n      {PROGRAM_UPGRADE}"
+    return None
+
+
 def service_matches(service, payment):
-    return (isinstance(service, dict) and service.get("enabled") is True
-            and service.get("protocolVersion") == 11 and service.get("priorityFeeWallet") == payment
-            and service.get("settlementProgram") == PROGRAM)
+    return service_issue(service, payment) is None
 
 
 def launch():
@@ -206,9 +226,7 @@ def trading_payer(data, migrating):
         if not confirm("No trading payer. Generate a dedicated trading key at node/keys/payer.json?"):
             raise SetupError("Install a dedicated trading key at node/keys/payer.json with mode 0600 and retry.")
         generate(PAYER)
-    payer = public_key(PAYER)
-    status("OK", "Trading wallet (fund this address) " + payer, "      ")
-    return payer
+    return public_key(PAYER)
 
 
 def keypair(payer, data, running_key, active):
@@ -242,8 +260,10 @@ def keypair(payer, data, running_key, active):
     payment = public_key(path)
     if payment in (payer, setting(data, CLEANUP)):
         raise SetupError("Use different trading, cleanup and payment addresses.")
-    if any(value and value != payment for value in (previous.get("payment"), active, configured)):
-        raise SetupError("Loaded signer, local keypair or saved payment address differs. Reconcile before continuing.")
+    if active and active != payment:
+        raise SetupError("Validator loaded a different payment signer. Check --vault-mev-priority-fee-keypair.")
+    if any(value and value != payment for value in (previous.get("payment"), configured)):
+        raise SetupError("Local keypair and saved payment address differ. Reconcile before continuing.")
     record = dict(path=str(path), payer=payer, payment=payment,
                   state="fresh" if fresh else previous.get("state", "existing"))
     if record != previous:
@@ -290,11 +310,13 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
             ("getVaultMevProgramAccountsStatus", "Enable the Vault program account index and full RPC."),
             ("arber_program_index", "Missing Vault index coverage. Apply the generated rules and restart the validator."),
             ("getVaultMevStatus", "Upgrade the validator to a v11 build with getVaultMevStatus and enable full RPC."),
-            ("VAULT_MEV_PROGRAM_ID", "Set VAULT_MEV_PROGRAM_ID in the validator service and restart it."),
+            # Older images referred to an environment variable in this error.
+            ("VAULT_MEV_PROGRAM_ID", PROGRAM_UPGRADE + " Restart manually during maintenance."),
+            ("Validator settlement program mismatch", PROGRAM_UPGRADE + " Restart manually during maintenance."),
             ("priority-fee-keypair", "Check --vault-mev-priority-fee-keypair and restart the validator."),
         ):
             if marker in err.stderr:
-                if marker in ("compatible Vault", "arber_program_index", "VAULT_MEV_PROGRAM_ID", "priority-fee-keypair"):
+                if marker in ("compatible Vault", "arber_program_index", "priority-fee-keypair"):
                     raise SettingsNeeded(hint)
                 raise SetupError(hint)
         raise SetupError("Image check failed. Check local RPC, payer, wallet addresses and validator coverage.")
@@ -320,8 +342,7 @@ def index_mode(live):
         if confirm("Prepare compact settings for an upgrade to a validator with arber_program_index support?"):
             mode = "arber_program_index"
     if mode != "program_accounts" and live.get("indexConfig") != "arber_program_index":
-        status("WARNING", "Use a validator with arber_program_index support on the next start.", "      ")
-        print("      For an older binary, run ARBER_VALIDATOR_INDEX_CONFIG=program_accounts ./arber init instead.")
+        status("WARNING", "Compact index selected. For older validator binaries see README.md.", "      ")
     return mode or "arber_program_index"
 
 
@@ -394,7 +415,7 @@ def merge(existing, generated, required_rules=()):
     return result
 
 
-def configure(profile, record, config, mode):
+def configure(profile, config, mode):
     generated = {"ipc_control_path": "/run/arber-ipc/validator/control",
                  "get_account_socket": {"enabled": True, "socket_path": "/run/arber-ipc/validator/accounts.sock"}}
     if mode == "arber_program_index":
@@ -424,15 +445,11 @@ def configure(profile, record, config, mode):
         with output.open("xb") as new:
             os.fchmod(new.fileno(), 0o600)
             new.write(payload)
-    print("      Required validator settings")
-    print("      --vault-mev-config", shlex.quote(str((config or output).absolute())))
-    print("      --vault-mev-priority-fee-keypair", shlex.quote(record["path"]))
-    print("      VAULT_MEV_PROGRAM_ID=" + profile["program"])
-    print("      Back up the payment signer securely. Never mount it in Docker.")
     if not config:
         return output.absolute(), False
+    filename = shlex.quote(str(config.absolute()))
     if not config.exists() and not config.is_symlink():
-        if confirm("Create the missing validator JSON file at the path above?"):
+        if confirm(f"Create the validator config at {filename}?"):
             with config.open("xb") as new:
                 os.fchmod(new.fileno(), 0o600)
                 new.write(payload)
@@ -453,23 +470,22 @@ def configure(profile, record, config, mode):
     except (OSError, ValueError, TypeError, AttributeError):
         status("WARNING", f"Merge {output} manually. Preserve unrelated validator settings.", "      ")
         return None, False
-    prompt = "Back up and merge the generated IPC and index settings into the file above?"
+    prompt = f"Back up {filename} and apply the IPC and index settings?"
     if mode == "arber_program_index" and updated != parsed:
         kept = len(updated.get("program_accounts", []))
         removed = len(parsed.get("program_accounts", [])) - kept
         print(f"      Matching image rules replaced by compact settings: {removed}. Explicit rules retained: {kept}.")
-        prompt = "Back up the file and apply the compact Arber index and IPC settings?"
+        prompt = f"Back up {filename} and apply the compact Arber index and IPC settings?"
     if updated != parsed and confirm(prompt):
         fd, backup = tempfile.mkstemp(prefix=config.name + ".before-arber-", dir=config.parent)
         with os.fdopen(fd, "wb") as saved:
             saved.write(raw)
         save(config, encode(updated), raw)
-        status("OK", "Merged. Backup " + shlex.quote(backup) + ". Restart the validator during maintenance.", "      ")
+        status("OK", "Config updated. Backup " + shlex.quote(backup), "      ")
         return config, True
     if updated != parsed:
         status("WARNING", f"Merge {output} manually before the validator restart.", "      ")
         return None, False
-    status("OK", "Validator IPC and discovery settings already match.", "      ")
     return config, False
 
 
@@ -538,33 +554,49 @@ def check_coverage(profile):
     return len(rules)
 
 
-def ready_for_setup(profile):
+def readiness_issue(profile):
     try:
-        return rpc("getHealth") == "ok" and check_coverage(profile) > 0
+        if rpc("getHealth") != "ok":
+            return "Validator is catching up. Wait for getHealth to return ok."
     except FAILURES:
-        return False
+        return "Local RPC health check failed. Check getHealth on 127.0.0.1:8899 and wait for catch-up."
+    try:
+        check_coverage(profile)
+    except SetupError as exc:
+        return str(exc)
+    return None
 
 
-def wait_for_service(record, process, changed, profile, require_compact=False):
+def wait_for_service(record, process, changed, profile, require_compact=False, announced=None):
     # A running service may still report the old settings after a successful disk edit.
+    previous = None
     while True:
         live = service_status()
+        issue = service_issue(live, record["payment"])
         if live.get("priorityFeeWallet") and live["priorityFeeWallet"] != record["payment"]:
-            raise SetupError("Loaded signer changed. Reconcile the validator settings before continuing.")
+            raise SetupError(issue)
         older = require_compact and live.get("indexConfig") == "program_accounts"
-        if not older and (not changed or not process or not process.exists()) and service_matches(live, record["payment"]):
-            if ready_for_setup(profile):
-                status("OK", "Validator v11, payment signer, program, RPC health and index coverage verified.", "      ")
-                return
-        status("WARNING", "Validator changes pending. No SOL sent.", "      ")
         if older:
-            print("      Restart during maintenance with a binary that supports arber_program_index.")
-        elif service_matches(live, record["payment"]) and not changed:
-            print("      Check RPC health, wait for catch-up and verify the generated discovery rules.")
+            issue = "Restart during maintenance with a binary that supports arber_program_index."
+        elif not issue and changed and process and process.exists():
+            issue = "The running validator has not loaded the new settings."
+        needs_restart = bool(issue and (live or changed))
+        if not issue:
+            issue = readiness_issue(profile)
+        if not issue:
+            status("OK", "Vault v11, payment signer and settlement program verified", "      ")
+            return
+        if issue != previous:
+            if issue != announced:
+                status("WARNING", issue, "      ")
+            announced = None
+            if needs_restart and not older:
+                print("      Apply with a manual restart during maintenance, then wait for catch-up.")
+            previous = issue
         else:
-            print("      Check the settings above. Restart the validator during maintenance and wait for catch-up.")
-        if not confirm("Recheck now after the manual restart? Choose no to resume later with ./arber init."):
-            raise SetupError("Setup paused. Rerun ./arber init after the validator is ready.")
+            print("      No change yet.")
+        if not confirm("Recheck now?"):
+            raise SetupPaused("Setup paused. No SOL sent.")
 
 
 def amount(lamports):
@@ -581,25 +613,26 @@ def funding_guide(record):
     genesis = rpc("getGenesisHash")
     if not isinstance(genesis, str) or not ADDRESS.fullmatch(genesis) or not rent:
         raise SetupError("Cannot verify cluster or rent. Check the validator RPC.")
-    print("      Local RPC http://127.0.0.1:8899   Genesis", genesis)
-    print("      Payment reserve required", amount(rent))
+    reserve = amount(rent)
     payment = rpc("getBalance", [record["payment"], confirmed])["value"]
-    print("      Current payment balance", amount(payment))
+    current = amount(payment)
     if payment == rent and record["state"] == "fresh":
         # A deposit observed outside setup must never be treated as a brand-new signer again.
         record["state"] = "existing"
         save(RECORD, encode(record))
     if payment != rent:
         if record["state"] != "fresh" or payment != 0:
-            raise SetupError("Payment reserve off rent. No automatic top-up. Check transaction history and "
-                             "reconcile the existing signer before retrying.")
-        print("      The simulated setup will include this reserve. Do not send SOL to the payment wallet.")
+            raise SetupError(f"Payment reserve off rent. Found {current}, expected {reserve}. "
+                             "No automatic top-up. Check transaction history before retrying.")
+        print("      Setup can fund the payment reserve of", reserve, "from the trading wallet.")
     while True:
         balance = rpc("getBalance", [record["payer"], confirmed])["value"]
-        print("      Trading balance", amount(balance))
+        trading = amount(balance)
         if balance > rent + (rent if payment == 0 else 0):
             return genesis
-        print("      Send SOL from your own wallet to the trading address on this cluster")
+        print("      Local RPC http://127.0.0.1:8899   Genesis", genesis)
+        print("      Trading balance", trading)
+        print("      Send SOL only to this trading address. Do not fund the payment wallet.")
         print("      " + record["payer"])
         # Current v11 snapshot and SPL Token account sizes. These estimates
         # never determine a transfer. The image simulates the actual costs.
@@ -623,6 +656,17 @@ def image_profile(image, payer):
     return profile
 
 
+def show_launcher_changes(issue, record, target, config, signer):
+    if issue:
+        status("WARNING", issue, "      ")
+    if not config:
+        print("      --vault-mev-config", shlex.quote(str(target)))
+    if not signer:
+        print("      --vault-mev-priority-fee-keypair", shlex.quote(record["path"]))
+    if not issue:
+        print("      Check --rpc-port 8899 and --full-rpc-api in the validator launcher.")
+
+
 def prepare(image, data, migrating=False, running=False, *, action="init"):
     original = data
     config, signer, process = launch()
@@ -631,7 +675,6 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
     payer = trading_payer(data, migrating)
     profile = image_profile(image, payer)
     record = keypair(payer, data, signer, live.get("priorityFeeWallet"))
-    status("OK", "Payment public address " + record["payment"], "      ")
     data = setting(data, PAYMENT, record["payment"])
     cleanup = setting(data, CLEANUP)
     if (not migrating and action != "stage" and sys.stdin.isatty()
@@ -642,24 +685,32 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
                 data = setting(data, CLEANUP, address)
     if not migrating and data != original:
         save(ENV, data, original)
-    target, changed = configure(profile, record, config, mode)
-    needs_launcher = not service_matches(live, record["payment"])
-    if action == "repair" and process and not needs_launcher:
-        # A healthy Vault endpoint does not imply the full local RPC is enabled.
+    target, changed = configure(profile, config, mode)
+    # A missing built-in program or an unavailable RPC cannot be fixed by
+    # rewriting a launcher that already has the required flags.
+    issue = service_issue(live, record["payment"])
+    # ARBER_VALIDATOR_CONFIG can identify a config file even when the running
+    # process has not been started with it.
+    config_flag = config
+    if process and (issue or action == "repair"):
         args = os.fsdecode(read_file(process / "cmdline")).rstrip("\0").split("\0")
-        needs_launcher = not config or not signer or not option(args, "--rpc-port") or "--full-rpc-api" not in args
+        config_flag = option(args, "--vault-mev-config")
+        needs_launcher = not config_flag or not signer or not option(args, "--rpc-port") or "--full-rpc-api" not in args
+    else:
+        needs_launcher = bool(issue and (not config or not signer))
+    announced = None
     if target and needs_launcher:
-        edited = arber_launcher.configure(process, target, Path(record["path"]), PROGRAM, confirm)
-        if not edited:
-            status("WARNING", "Check the launch flags and program above before the next validator restart.", "      ")
-            print("      Check --full-rpc-api on 127.0.0.1:8899. See README.md for manual setup.")
-        changed |= edited
+        show_launcher_changes(issue, record, target, config_flag, signer)
+        announced = issue
+        changed |= arber_launcher.configure(process, target, Path(record["path"]), confirm)
+    elif issue and (migrating or action in ("stage", "repair") or not target):
+        status("WARNING", issue, "      ")
     if action in ("stage", "repair"):
         # Even a healthy v11 endpoint must never enter the funding path here.
         if not target:
             raise SetupError("Finish the validator config merge manually or rerun ./arber init to approve it.")
         status("OK", "Validator config prepared at " + shlex.quote(str(target)), "      ")
-        if action == "repair" and (changed or needs_launcher):
+        if action == "repair" and (changed or needs_launcher or issue):
             print("      Apply validator changes with a manual restart during maintenance.")
             print("      Wait for catch-up and rerun ./arber init.")
         return data
@@ -668,16 +719,15 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
     if running:
         raise SetupError("Migration prepared. Stop Arber with ./arber stop before upgrading the validator. "
                          "After restart and catch-up, rerun ./arber upgrade.")
-    if not target and not (service_matches(live, record["payment"]) and ready_for_setup(profile)):
+    if not target and (issue or readiness_issue(profile)):
         raise SetupError("No SOL sent. Finish validator configuration and retry.")
     require_compact = bool(target) and mode == "arber_program_index"
     if migrating:
-        if (changed or not service_matches(live, record["payment"])
-                or (require_compact and live.get("indexConfig") == "program_accounts")):
-            raise SetupError("No SOL sent. Upgrade the validator, apply the signer and program above, and restart. "
+        if changed or issue or (require_compact and live.get("indexConfig") == "program_accounts"):
+            raise SetupError("No SOL sent. Upgrade the validator, check its signer and program, and restart. "
                              "The local getVaultMevStatus must confirm the v11 settings before migration.")
     else:
-        wait_for_service(record, process, changed, profile, require_compact=require_compact)
+        wait_for_service(record, process, changed, profile, require_compact=require_compact, announced=announced)
     while True:
         genesis = funding_guide(record) if not migrating else None
         try:
@@ -686,13 +736,14 @@ def prepare(image, data, migrating=False, running=False, *, action="init"):
         except FundingNeeded as exc:
             if migrating or not confirm(f"{exc} Recheck after funding {payer}?"):
                 raise
-    status("OK", f"Payment reserve {result['reserve']} lamports, snapshot and WSOL account ready", "      ")
-    if not migrating:
-        preflight(image, data)
+    if migrating:
+        status("OK", f"Payment reserve {result['reserve']} lamports, snapshot and WSOL account ready", "      ")
+    else:
+        preflight(image, data, concise=True)
     return data
 
 
-def preflight(image, data):
+def preflight(image, data, *, concise=False):
     payer = public_key(PAYER)
     record = json.loads(read_file(RECORD)) if RECORD.is_file() else {}
     if record.get("payer") != payer or record.get("payment") != setting(data, PAYMENT):
@@ -705,8 +756,11 @@ def preflight(image, data):
     if public_key(Path(record["path"])) != record["payment"]:
         raise SetupError("Restore the validator payment signer matching the saved public address.")
     result = invoke(image, payer, "preflight", data)
-    status("OK", "Protocol v11, signer, reserve, snapshot and unwrap simulation verified", "      ")
-    status("OK", f"Vault index covers all {result['rules']} required rules", "      ")
+    if concise:
+        status("OK", f"Reserve, snapshot and WSOL verified. Vault index coverage {result['rules']}/{result['rules']}", "      ")
+    else:
+        status("OK", "Protocol v11, signer, reserve, snapshot and unwrap simulation verified", "      ")
+        status("OK", f"Vault index covers all {result['rules']} required rules", "      ")
     if not result["history"]:
         status("WARNING", "Enable RPC transaction history for historical landing reports.", "      ")
 
@@ -728,6 +782,9 @@ def main(action, image):
         else:
             preflight(image, data)
         return 0
+    except SetupPaused:
+        print("      No SOL sent.")
+        return 1
     except FAILURES as exc:
         message = (str(exc) if isinstance(exc, SetupError) else
                    "Check Docker, solana-keygen, local RPC and setup file permissions. Rerun ./arber init.")

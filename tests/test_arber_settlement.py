@@ -122,7 +122,7 @@ class SettlementTests(unittest.TestCase):
                 patch.object(setup, "wait_for_service") as wait, \
                 patch.object(setup, "funding_guide") as funding, patch.object(setup, "provision") as provision:
             self.assertEqual(setup.main("repair", "id"), 0)
-            launcher.assert_called_once_with(process, config, payment, setup.PROGRAM, setup.confirm)
+            launcher.assert_called_once_with(process, config, payment, setup.confirm)
             image.assert_called_once_with("id", PAYER, "profile")
             wait.assert_not_called()
             funding.assert_not_called()
@@ -197,29 +197,40 @@ class SettlementTests(unittest.TestCase):
                 setup.invoke("image", PAYER, "prepare", BASE)
             self.assertNotIn("sensitive", str(error.exception))
 
+    def test_old_and_new_image_program_errors_require_a_binary_update(self):
+        for error in ("Check VAULT_MEV_PROGRAM_ID and restart the validator",
+                      "Validator settlement program mismatch"):
+            failure = subprocess.CalledProcessError(1, ["docker"], stderr=error)
+            with self.subTest(error=error), patch.object(subprocess, "run", side_effect=failure):
+                with self.assertRaisesRegex(setup.SetupError, "Rebuild the validator") as raised:
+                    setup.invoke("image", PAYER, "preflight", BASE)
+                self.assertNotIsInstance(raised.exception, setup.SettingsNeeded)
+                self.assertNotIn("VAULT_MEV_PROGRAM_ID", str(raised.exception))
+        self.ask.assert_not_called()
+
     def test_validator_merge_preserves_user_fields_and_backs_up(self):
         config = Path.cwd() / "vault.json"
         existing = dict(ipc_control_path="old", metrics_port=9100, get_account_socket={"extra": True},
                         program_accounts=[dict(program=CLEANUP), dict(program=PAYER)])
         original = json.dumps(existing).encode()
         config.write_bytes(original)
-        setup.configure(PROFILE, self.record, config, "program_accounts")
+        setup.configure(PROFILE, config, "program_accounts")
         self.assertEqual(next(config.parent.glob("vault.json.before-arber-*")).read_bytes(), original)
         updated = json.loads(config.read_bytes())
         self.assertTrue(updated["program_accounts"][0]["protected"])
         self.assertEqual(len(updated["program_accounts"]), 2)
         self.assertEqual(updated["metrics_port"], 9100)
         self.assertTrue(updated["get_account_socket"]["extra"])
-        setup.configure(PROFILE, self.record, config, "program_accounts")
+        setup.configure(PROFILE, config, "program_accounts")
         self.ask.assert_called_once()
         generated = setup.NODE / "vault-mev.generated.json"
         generated.write_bytes(original)
         self.ask.return_value = False
-        setup.configure(PROFILE, self.record, generated, "program_accounts")
+        setup.configure(PROFILE, generated, "program_accounts")
         self.assertEqual(generated.read_bytes(), original)
 
     def test_compact_index_uses_trading_wallet(self):
-        setup.configure(PROFILE, self.record, None, "arber_program_index")
+        setup.configure(PROFILE, None, "arber_program_index")
         generated = json.loads((setup.NODE / "vault-mev.generated.json").read_bytes())
         self.assertEqual(generated["arber_program_index"], dict(enabled=True, payer=PAYER))
         self.assertNotIn("program_accounts", generated)
@@ -251,7 +262,7 @@ class SettlementTests(unittest.TestCase):
                                                  liquidation=dict(save=True)))
         path = Path.cwd() / "vault.json"
         path.write_bytes(setup.encode(existing))
-        setup.configure(profile, self.record, path, "arber_program_index")
+        setup.configure(profile, path, "arber_program_index")
         updated = json.loads(path.read_bytes())["arber_program_index"]
         self.assertEqual(updated["liquidation"], dict(save=True, kamino=True, marginfi=True))
         self.assertFalse(updated["global_alts"])
@@ -263,18 +274,18 @@ class SettlementTests(unittest.TestCase):
         original = setup.encode(dict(metrics_port=9463, program_accounts=[rule, *custom]))
         path.write_bytes(original)
         self.ask.return_value = False
-        self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (None, False))
+        self.assertEqual(setup.configure(PROFILE, path, "arber_program_index"), (None, False))
         self.assertEqual(path.read_bytes(), original)
         self.assertFalse(list(path.parent.glob("*.before-arber-*")))
         self.ask.return_value = True
-        self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (path, True))
+        self.assertEqual(setup.configure(PROFILE, path, "arber_program_index"), (path, True))
         self.assertIn("compact settings: 1. Explicit rules retained: 3", self.output.getvalue())
         updated = json.loads(path.read_bytes())
         self.assertEqual(updated["program_accounts"], custom)
         self.assertEqual(updated["metrics_port"], 9463)
         self.assertEqual(updated["arber_program_index"], dict(enabled=True, payer=PAYER))
         self.ask.reset_mock()
-        self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (path, False))
+        self.assertEqual(setup.configure(PROFILE, path, "arber_program_index"), (path, False))
         self.ask.assert_not_called()
         self.assertEqual([f.read_bytes() for f in path.parent.glob("*.before-arber-*")], [original])
 
@@ -283,7 +294,7 @@ class SettlementTests(unittest.TestCase):
                         program_accounts=PROFILE["program_accounts"])
         path = Path.cwd() / "vault.json"
         path.write_bytes(setup.encode(existing))
-        setup.configure(PROFILE, self.record, path, "arber_program_index")
+        setup.configure(PROFILE, path, "arber_program_index")
         updated = json.loads(path.read_bytes())
         self.assertEqual(updated["program_accounts"], existing["program_accounts"])
         self.assertEqual(updated["arber_program_index"], existing["arber_program_index"])
@@ -291,7 +302,7 @@ class SettlementTests(unittest.TestCase):
     def test_previous_validator_coverage_does_not_confirm_a_staged_compact_upgrade(self):
         self.ask.return_value = False
         with patch.object(setup, "service_status", return_value=dict(LIVE, indexConfig="program_accounts")), \
-                patch.object(setup, "ready_for_setup", return_value=True) as ready:
+                patch.object(setup, "readiness_issue", return_value=None) as ready:
             with self.assertRaisesRegex(setup.SetupError, "paused"):
                 setup.wait_for_service(self.record, None, False, PROFILE, require_compact=True)
             ready.assert_not_called()
@@ -304,7 +315,7 @@ class SettlementTests(unittest.TestCase):
                          dict(program_accounts=[dict(program=CLEANUP, partition_pubkey_offset=50)]),
                          dict(program_accounts=None)):
             path.write_bytes(setup.encode(existing))
-            self.assertEqual(setup.configure(PROFILE, self.record, path, "arber_program_index"), (None, False))
+            self.assertEqual(setup.configure(PROFILE, path, "arber_program_index"), (None, False))
             self.assertEqual(path.read_bytes(), setup.encode(existing))
         self.ask.assert_not_called()
 
@@ -342,20 +353,20 @@ class SettlementTests(unittest.TestCase):
     def test_missing_and_partial_validator_config(self):
         target = Path.cwd() / "vault.json"
         self.ask.return_value = False
-        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (None, False))
+        self.assertEqual(setup.configure(PROFILE, target, "program_accounts"), (None, False))
         self.assertFalse(target.exists())
         self.ask.return_value = True
-        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (target, True))
+        self.assertEqual(setup.configure(PROFILE, target, "program_accounts"), (target, True))
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
         target.write_text('{"metrics_port": 9000}')
-        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (target, True))
+        self.assertEqual(setup.configure(PROFILE, target, "program_accounts"), (target, True))
         cfg = json.loads(target.read_text())
         self.assertEqual(cfg["ipc_control_path"], "/run/arber-ipc/validator/control")
         self.assertTrue(cfg["get_account_socket"]["enabled"])
         self.assertEqual(cfg["metrics_port"], 9000)
         self.assertEqual(cfg["program_accounts"], PROFILE["program_accounts"])
         target.write_text('{ /* local */ "metrics_port": 9000 }')
-        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (None, False))
+        self.assertEqual(setup.configure(PROFILE, target, "program_accounts"), (None, False))
         self.assertIn("/* local */", target.read_text())
 
     def test_recheck_waits_for_restart_health_and_index(self):
@@ -375,6 +386,109 @@ class SettlementTests(unittest.TestCase):
         method, params = rpc.call_args.args
         self.assertEqual(method, "getVaultMevProgramAccountsStatus")
         self.assertNotIn("protected", params[0][0])
+        self.assertIn("health check failed", self.output.getvalue())
+        self.assertIn("Only 0/1 queries covered", self.output.getvalue())
+
+    def test_recheck_distinguishes_rpc_service_protocol_and_signer(self):
+        for live, hint in [({}, "getVaultMevStatus"), ({"enabled": False}, "--vault-mev-config"),
+                           (dict(LIVE, protocolVersion=10), "protocol v11"),
+                           (dict(LIVE, priorityFeeWallet=None), "--vault-mev-priority-fee-keypair"),
+                           (dict(LIVE, settlementProgram=None), "No settlement program"),
+                           (dict(LIVE, settlementProgram=PAYER), "Wrong settlement program")]:
+            with self.subTest(hint=hint):
+                self.assertIn(hint, setup.service_issue(live, PAY))
+                self.assertFalse(setup.service_matches(live, PAY))
+        self.assertIsNone(setup.service_issue(LIVE, PAY))
+
+    def test_recheck_after_validator_upgrade_waits_for_restart_and_then_health(self):
+        process = Path.cwd() / "old-process"
+        process.mkdir()
+        def recheck(_):
+            if process.exists():
+                process.rmdir()
+            return True
+
+        self.ask.side_effect = recheck
+        with patch.object(setup, "service_status", side_effect=[dict(LIVE, settlementProgram=None), LIVE, LIVE]), \
+                patch.object(setup, "rpc", side_effect=["behind", "ok", {"covered": [True]}]):
+            announced = setup.service_issue(dict(LIVE, settlementProgram=None), PAY)
+            setup.wait_for_service(self.record, process, True, PROFILE, announced=announced)
+        self.assertIn("manual restart", self.output.getvalue())
+        self.assertIn("catching up", self.output.getvalue())
+        self.assertNotIn("export VAULT_MEV_PROGRAM_ID", self.output.getvalue())
+        self.assertEqual(self.ask.call_count, 2)
+
+    def test_missing_program_does_not_repeat_flags_or_enter_funding(self):
+        config = Path.cwd() / "vault.json"
+        config.write_bytes(setup.encode(dict(ipc_control_path="/run/arber-ipc/validator/control",
+            get_account_socket=dict(enabled=True, socket_path="/run/arber-ipc/validator/accounts.sock"),
+            arber_program_index=dict(enabled=True, payer=PAYER))))
+        signer = Path(self.record["path"])
+        process = Path.cwd() / "validator"
+        process.mkdir()
+        args = ["agave-validator", "--vault-mev-config", str(config), "--vault-mev-priority-fee-keypair",
+                str(signer), "--rpc-port", "8899", "--full-rpc-api"]
+        (process / "cmdline").write_bytes("\0".join(args).encode())
+        self.ask.side_effect = [True, False]
+        with patch.object(setup, "schema", return_value=2), \
+                patch.object(setup, "containers", return_value=[]), \
+                patch.object(setup, "launch", return_value=(config, signer, process)), \
+                patch.object(setup, "service_status", return_value=dict(LIVE, indexConfig="arber_program_index",
+                                                                          settlementProgram=None)), \
+                patch.object(setup, "trading_payer", return_value=PAYER), \
+                patch.object(setup, "keypair", return_value=self.record), \
+                patch.object(setup, "invoke", return_value=PROFILE) as image, \
+                patch.object(setup.arber_launcher, "configure", return_value=False) as launcher, \
+                patch.object(setup, "funding_guide") as funding:
+            self.assertEqual(setup.main("init", "id"), 1)
+            funding.assert_not_called()
+            image.assert_called_once_with("id", PAYER, "profile")
+            launcher.assert_not_called()
+        output = self.output.getvalue()
+        self.assertEqual(output.count("Rebuild the validator"), 1)
+        self.assertNotIn("VAULT_MEV_PROGRAM_ID", output)
+        self.assertIn("No settlement program loaded", output)
+        self.assertIn("No change yet", output)
+        self.assertIn("No SOL sent", output)
+        for noise in ("--vault-mev-config", "--vault-mev-priority-fee-keypair", PAY, PAYER,
+                      "Validator changes pending", "Required validator settings"):
+            self.assertNotIn(noise, output)
+
+    def test_wrong_program_cannot_be_overridden_by_an_environment_variable(self):
+        with patch.dict(os.environ, VAULT_MEV_PROGRAM_ID=setup.PROGRAM), \
+                patch.object(setup, "service_status", return_value=dict(LIVE, settlementProgram=PAYER)), \
+                patch.object(setup, "rpc") as rpc:
+            self.ask.return_value = False
+            with self.assertRaises(setup.SetupPaused):
+                setup.wait_for_service(self.record, None, False, PROFILE)
+            rpc.assert_not_called()
+        self.assertIn("Wrong settlement program loaded", self.output.getvalue())
+        self.assertIn("Rebuild the validator", self.output.getvalue())
+
+    def test_unavailable_status_only_prompts_for_launcher_when_flags_are_missing(self):
+        process = Path.cwd() / "validator"
+        process.mkdir()
+        config = Path.cwd() / "vault.json"
+        signer = Path(self.record["path"])
+        self.ask.return_value = False
+        args = ["agave-validator", "--vault-mev-config", str(config), "--vault-mev-priority-fee-keypair",
+                str(signer), "--rpc-port", "8899"]
+        with patch.object(setup, "launch", return_value=(config, signer, process)), \
+                patch.object(setup, "service_status", return_value={}), \
+                patch.object(setup, "trading_payer", return_value=PAYER), \
+                patch.object(setup, "keypair", return_value=self.record), \
+                patch.object(setup, "invoke", return_value=PROFILE), \
+                patch.object(setup, "configure", return_value=(config, False)), \
+                patch.object(setup.arber_launcher, "configure", return_value=False) as launcher, \
+                patch.object(setup, "provision") as provision:
+            for flags in (args + ["--full-rpc-api"], args):
+                (process / "cmdline").write_bytes("\0".join(flags).encode())
+                with self.assertRaises(setup.SetupPaused):
+                    setup.prepare("image", setup.ENV.read_bytes())
+                self.assertEqual(launcher.called, "--full-rpc-api" not in flags)
+            provision.assert_not_called()
+        self.assertIn("getVaultMevStatus", self.output.getvalue())
+        self.assertNotIn("manual restart", self.output.getvalue())
 
     def test_no_funding_when_service_changes_or_simulation_is_inconsistent(self):
         with patch.object(setup, "service_status", return_value=dict(LIVE, priorityFeeWallet=PAYER)), \

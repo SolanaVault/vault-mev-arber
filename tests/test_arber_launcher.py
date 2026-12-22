@@ -8,7 +8,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 import arber_launcher as launcher
-from arber_settlement import PROGRAM
 
 CONFIG = Path("/home/sol/vault.json")
 SIGNER = Path("/home/sol/payment.json")
@@ -50,12 +49,12 @@ class LauncherTests(unittest.TestCase):
     def test_direct_systemd_unit_preserves_affinity_and_reloads_only(self):
         with patch.object(launcher, "service", return_value=self.info), \
                 patch.object(launcher, "start_command", return_value=COMMAND):
-            self.assertTrue(launcher.configure(self.process, CONFIG, SIGNER, PROGRAM, self.ask))
+            self.assertTrue(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
         write, reload = self.run.call_args_list
         self.assertEqual(write.args[0][:2], ["sudo", "install"])
         self.assertTrue(write.args[0][-1].endswith("/agave-validator.service.d/90-arber.conf"))
         content = write.kwargs["input"].decode()
-        self.assertIn("Environment=VAULT_MEV_PROGRAM_ID=" + PROGRAM, content)
+        self.assertNotIn("Environment=", content)
         self.assertIn(f"ExecStart=\nExecStart={COMMAND} --vault-mev-config {CONFIG} "
                       f"--vault-mev-priority-fee-keypair {SIGNER}\n", content)
         self.assertEqual(reload.args[0], ["sudo", "systemctl", "daemon-reload"])
@@ -65,15 +64,15 @@ class LauncherTests(unittest.TestCase):
         with patch.object(launcher, "service", return_value=self.info), \
                 patch.object(launcher, "start_command", return_value=COMMAND) as command:
             self.ask.return_value = False
-            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, PROGRAM, self.ask))
+            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
             self.ask.return_value = True
             command.side_effect = [COMMAND, COMMAND + " --changed"]
-            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, PROGRAM, self.ask))
+            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
             command.side_effect = None
             existing = self.root / (UNIT + ".d") / "90-arber.conf"
             existing.parent.mkdir()
             existing.write_text("custom")
-            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, PROGRAM, self.ask))
+            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
             self.assertEqual(existing.read_text(), "custom")
         self.run.assert_not_called()
 
@@ -88,38 +87,70 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.start_command(fragment, [override])
         with self.assertRaises(ValueError):
-            launcher.drop_in(COMMAND, ARGS + ["--changed"], CONFIG, SIGNER, PROGRAM)
+            launcher.drop_in(COMMAND, ARGS + ["--changed"], CONFIG, SIGNER)
         with self.assertRaises(ValueError):
-            launcher.drop_in(COMMAND, ARGS, "/config%u", SIGNER, PROGRAM)
+            launcher.drop_in(COMMAND, ARGS, "/config%u", SIGNER)
 
     def test_simple_wrapper_merges_once_and_preserves_backup_and_mode(self):
         original = self.script.read_bytes()
         with patch.object(launcher, "service", return_value=self.info), \
                 patch.object(launcher, "start_command", return_value=str(self.script)):
-            self.assertTrue(launcher.configure(self.process, CONFIG, SIGNER, PROGRAM, self.ask))
-            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, PROGRAM, self.ask))
+            self.assertTrue(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
+            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
         self.ask.assert_called_once()
         backup, = self.root.glob("start.sh.before-arber-*")
         self.assertEqual(backup.read_bytes(), original)
         self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(self.script.stat().st_mode), 0o750)
         text = self.script.read_text()
-        self.assertIn("export VAULT_MEV_PROGRAM_ID=" + PROGRAM, text)
+        self.assertIn("export VAULT_MEV_PROGRAM_ID=old\n", text)
         self.assertIn("exec /usr/bin/taskset -c 2-7 /opt/agave-validator", text)
         self.assertIn(f"--vault-mev-config {CONFIG} --vault-mev-priority-fee-keypair {SIGNER}", text)
         self.assertIn("\\\n   --ledger /ledger", text)
         self.assertEqual(text.count("--rpc-port"), 1)
         self.run.assert_not_called()
 
+    def test_complete_unit_needs_no_override_or_elevation(self):
+        command = f"{COMMAND} --vault-mev-config {CONFIG} --vault-mev-priority-fee-keypair {SIGNER}"
+        (self.process / "cmdline").write_bytes("\0".join(command.split()[3:]).encode())
+        self.assertFalse(launcher.install_override(self.process, self.info, command, CONFIG, SIGNER, self.ask))
+        self.ask.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_complete_multiline_validator_command_needs_no_edits(self):
+        command = (
+            "exec /home/operator/.local/share/solana/install/active_release/bin/agave-validator \\\n"
+            " --entrypoint example.net:8001 \\\n"
+            " --rpc-port 8899 --private-rpc --full-rpc-api \\\n"
+            " --experimental-poh-pinned-cpu-core 2 \\\n"
+            " --block-engine-url https://example.net \\\n"
+            f" --vault-mev-config {CONFIG} \\\n"
+            f" --vault-mev-priority-fee-keypair {SIGNER} \\\n"
+            " --xdp-cpu-cores 1 --xdp-zero-copy \\\n"
+            " --block-production-method central-scheduler-packing-indexed\n"
+        )
+        self.script.write_text("#!/bin/bash\n" + command)
+        with patch.dict(os.environ, ARBER_VALIDATOR_LAUNCHER=str(self.script)):
+            self.script.chmod(0o775)
+            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
+            self.assertIn("0775", self.output.getvalue())
+            self.ask.assert_not_called()
+            self.script.chmod(0o750)
+            self.assertFalse(launcher.configure(self.process, CONFIG, SIGNER, self.ask))
+        self.ask.assert_not_called()
+        self.assertEqual(self.script.read_text(), "#!/bin/bash\n" + command)
+        self.run.assert_not_called()
+
     def test_script_can_prepare_disabled_plugin_without_opening_public_rpc(self):
         text = "#!/bin/sh\nexec /opt/agave-validator --identity /key\n"
-        updated = launcher.patch_script(text, CONFIG, SIGNER, PROGRAM)
+        updated = launcher.patch_script(text, CONFIG, SIGNER)
+        self.assertNotIn("VAULT_MEV_PROGRAM_ID", updated)
         self.assertIn("--rpc-port 8899 --private-rpc --rpc-bind-address 127.0.0.1 --full-rpc-api", updated)
         for args in ("--rpc-port 1234", "--rpc-port 8899 --rpc-bind-address 0.0.0.0",
                      "--vault-mev-priority-fee-keypair=/different", "--vault-mev-config /wrong",
                      "$OPTIONS", "$(command)", "&& other", "--rpc-port 8899 --rpc-port 8899"):
             with self.subTest(args=args), self.assertRaises(ValueError):
-                launcher.patch_script(text.rstrip() + " " + args + "\n", CONFIG, SIGNER, PROGRAM)
+                launcher.patch_script(text.rstrip() + " " + args + "\n", CONFIG, SIGNER)
 
     def test_changed_script_and_symlinks_are_not_replaced(self):
         changed = "#!/bin/bash\n# changed\n"
@@ -130,9 +161,9 @@ class LauncherTests(unittest.TestCase):
         link = self.root / "linked.sh"
         link.symlink_to(self.script)
         with self.assertRaises(ValueError):
-            launcher.update_script(link, CONFIG, SIGNER, PROGRAM, self.ask)
+            launcher.update_script(link, CONFIG, SIGNER, self.ask)
         with self.assertRaises(ValueError):
-            launcher.update_script(self.script, CONFIG, SIGNER, PROGRAM, change)
+            launcher.update_script(self.script, CONFIG, SIGNER, change)
         self.assertEqual(self.script.read_text(), changed)
-        self.assertFalse(launcher.configure(None, CONFIG, SIGNER, PROGRAM, self.ask))
+        self.assertFalse(launcher.configure(None, CONFIG, SIGNER, self.ask))
         self.run.assert_not_called()

@@ -23,6 +23,17 @@ def host(n, group_size):
 
 
 class PlanTests(unittest.TestCase):
+    def test_unrestricted_validator_has_one_advisory_for_all_48_cpus(self):
+        siblings, cache, online = host(24, 3)
+        with patch.object(setup, "topology", return_value=(online, siblings, cache, [])), \
+                patch.object(setup.os, "sched_getaffinity", create=True, return_value=online), \
+                patch.object(setup, "read", return_value=""), \
+                patch.object(setup, "validator_masks", return_value={"42": online}), \
+                redirect_stdout(io.StringIO()) as output, \
+                self.assertRaisesRegex(ValueError, "all 48 CPUs. Placement unchanged. See ./arber cpus"):
+            setup.inspect_host()
+        self.assertEqual(output.getvalue(), "")
+
     def test_setup_status_respects_terminal_and_no_color(self):
         for is_tty, env, color in ((True, {}, True), (False, {}, False), (True, {"NO_COLOR": "1"}, False),
                                   (True, {"TERM": "dumb"}, False)):
