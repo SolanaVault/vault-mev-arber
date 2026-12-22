@@ -18,7 +18,8 @@ CLEANUP = "So11111111111111111111111111111111111111112"
 BASE = (setup.CLEANUP + "=" + CLEANUP + "\n").encode()
 PROFILE = dict(payer=PAYER, program=setup.PROGRAM, protocol=11,
                program_accounts=[dict(program=CLEANUP, protected=True, partition_pubkey_offset=None)])
-PLAN = dict(ready=False, genesis="cluster", payer=PAYER, payment=PAY, funding=123,
+LIVE = dict(enabled=True, protocolVersion=11, priorityFeeWallet=PAY, settlementProgram=setup.PROGRAM)
+PLAN = dict(ready=False, genesis=CLEANUP, reserve=123, payer=PAYER, payment=PAY, funding=123,
             snapshot="PDA", snapshotRent=456, wsol="ATA", wsolRent=789, fee=1234,
             total=2602, approval=PAY)
 
@@ -72,13 +73,23 @@ class SettlementTests(unittest.TestCase):
                 return PROFILE
             self.assertEqual(setup.setting(data, setup.PAYMENT), PAY)
             if action == "prepare":
-                return PLAN if fresh else dict(ready=True, reserve=123)
+                return PLAN if fresh else dict(ready=True, reserve=123, genesis=CLEANUP)
+            if action == "preflight":
+                return dict(rules=1, history=True)
             self.assertTrue(fresh)
             self.assertEqual((action, approval), ("apply", PAY))
             return dict(ready=True, signature="ok", reserve=123)
 
-        with patch.object(setup, "launch", return_value=(None, None)), \
-                patch.object(setup, "rpc", return_value={}), \
+        def fake_rpc(method, params=()):
+            if method == "getBalance":
+                return {"value": 5000 if params[0] == PAYER else 123 if setup.RECORD.exists() and
+                        json.loads(setup.RECORD.read_bytes())["state"] == "ready" else 0}
+            return {"getHealth": "ok", "getVaultMevStatus": LIVE if setup.KEY.exists() else {},
+                    "getMinimumBalanceForRentExemption": 123, "getGenesisHash": CLEANUP,
+                    "getVaultMevProgramAccountsStatus": {"covered": [True]}}[method]
+
+        with patch.object(setup, "launch", return_value=(None, None, None)), \
+                patch.object(setup, "rpc", side_effect=fake_rpc), \
                 patch.object(subprocess, "run", side_effect=fake_keygen), \
                 patch.object(setup, "invoke", side_effect=fake_image) as image:
             setup.prepare("image", BASE)
@@ -132,7 +143,8 @@ class SettlementTests(unittest.TestCase):
             self.assertEqual(image.call_count, 1)
             self.assertEqual(self.record["state"], "fresh")
         self.ask.return_value = True
-        with patch.object(setup, "invoke", side_effect=[PLAN, subprocess.TimeoutExpired("docker", 1)]):
+        with patch.object(setup, "invoke", side_effect=[PLAN, subprocess.TimeoutExpired("docker", 1)]), \
+                patch.object(setup, "service_status", return_value=LIVE):
             with self.assertRaisesRegex(setup.SetupError, "unconfirmed"):
                 setup.provision("image", BASE, self.record)
         saved = json.loads(setup.RECORD.read_bytes())
@@ -186,6 +198,82 @@ class SettlementTests(unittest.TestCase):
         self.assertNotIn("program_accounts", generated)
         with self.assertRaises(setup.SetupError):
             setup.merge({"program_accounts": []}, generated)
+
+    def test_payer_generation_never_replaces_a_missing_recorded_key(self):
+        setup.PAYER.unlink()
+        with patch.object(setup, "generate") as generate:
+            for data, migrating in ((BASE, True), (setup.setting(BASE, setup.PAYMENT, PAY), False)):
+                with self.assertRaisesRegex(setup.SetupError, "Restore"):
+                    setup.trading_payer(data, migrating)
+            setup.RECORD.write_bytes(setup.encode(self.record))
+            with self.assertRaisesRegex(setup.SetupError, "Restore"):
+                setup.trading_payer(BASE, False)
+            self.ask.assert_not_called()
+            generate.assert_not_called()
+
+    def test_missing_and_partial_validator_config(self):
+        target = Path.cwd() / "vault.json"
+        self.ask.return_value = False
+        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (None, False))
+        self.assertFalse(target.exists())
+        self.ask.return_value = True
+        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (target, True))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        target.write_text('{"metrics_port": 9000}')
+        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (target, True))
+        cfg = json.loads(target.read_text())
+        self.assertEqual(cfg["ipc_control_path"], "/run/arber-ipc/validator/control")
+        self.assertTrue(cfg["get_account_socket"]["enabled"])
+        self.assertEqual(cfg["metrics_port"], 9000)
+        self.assertEqual(cfg["program_accounts"], PROFILE["program_accounts"])
+        target.write_text('{ /* local */ "metrics_port": 9000 }')
+        self.assertEqual(setup.configure(PROFILE, self.record, target, "program_accounts"), (None, False))
+        self.assertIn("/* local */", target.read_text())
+
+    def test_recheck_waits_for_restart_health_and_index(self):
+        process = Path.cwd() / "old-process"
+        process.mkdir()
+        def recheck(_):
+            if process.exists():
+                process.rmdir()
+            return True
+
+        self.ask.side_effect = recheck
+        with patch.object(setup, "service_status", return_value=LIVE), \
+                patch.object(setup, "rpc", side_effect=[KeyError(), "ok", {"covered": [False]},
+                                                        "ok", {"covered": [True]}]) as rpc:
+            setup.wait_for_service(self.record, process, True, PROFILE)
+        self.assertEqual(self.ask.call_count, 3)
+        method, params = rpc.call_args.args
+        self.assertEqual(method, "getVaultMevProgramAccountsStatus")
+        self.assertNotIn("protected", params[0][0])
+
+    def test_no_funding_when_service_changes_or_simulation_is_inconsistent(self):
+        with patch.object(setup, "service_status", return_value=dict(LIVE, priorityFeeWallet=PAYER)), \
+                patch.object(setup, "invoke", return_value=PLAN) as image:
+            with self.assertRaisesRegex(setup.SetupError, "configuration changed"):
+                setup.provision("image", BASE, self.record, CLEANUP)
+            self.assertEqual(image.call_count, 1)
+        self.ask.reset_mock()
+        for bad in (dict(PLAN, genesis=PAYER), dict(PLAN, payment=PAYER), dict(PLAN, funding=124)):
+            with patch.object(setup, "invoke", return_value=bad) as image:
+                with self.assertRaises(setup.SetupError):
+                    setup.provision("image", BASE, self.record, CLEANUP)
+                self.assertEqual(image.call_count, 1)
+        self.ask.assert_not_called()
+
+    def test_guide_rechecks_deposit_and_never_automatically_replaces_lost_reserve(self):
+        with patch.object(setup, "rpc", side_effect=[100, CLEANUP, {"value": 0}, {"value": 0},
+                                                     120, 130, {"value": 1000}]):
+            self.assertEqual(setup.funding_guide(self.record), CLEANUP)
+        self.assertIn("0.000000450 SOL", self.output.getvalue())
+        with patch.object(setup, "rpc", side_effect=[100, CLEANUP, {"value": 100}, {"value": 1000}]):
+            setup.funding_guide(self.record)
+        self.assertEqual(json.loads(setup.RECORD.read_bytes())["state"], "existing")
+        for state, balance in (("submitted", 0), ("existing", 0), ("fresh", 101), ("ready", 99)):
+            with patch.object(setup, "rpc", side_effect=[100, CLEANUP, {"value": balance}]):
+                with self.assertRaisesRegex(setup.SetupError, "off rent"):
+                    setup.funding_guide(dict(self.record, state=state))
 
     def test_status_checks_exact_rent_without_keys(self):
         setup.PAYER.unlink()

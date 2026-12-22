@@ -339,7 +339,7 @@ payer_readable() {
 }
 
 install_kit() {
-    local skip_ipc=false skip_cpu=false assume_yes=false cpu_flag=
+    local skip_ipc=false skip_cpu=false assume_yes=false pending=false cpu_flag=
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --skip-ipc) skip_ipc=true ;;
@@ -357,15 +357,17 @@ install_kit() {
     else
         ok "Fresh install"
         install_image "$@"
+        lock_installation
     fi
     if [[ $skip_ipc == false ]]; then setup_ipc; fi
     if [[ $skip_cpu == false ]]; then setup_cpus "$cpu_flag"; fi
     if paired_install; then
+        pending=true
         step "Preparing Vault priority fee settlement"
         verify_image 2>/dev/null || fail "Restore the image matching node/.image-id before setup."
         ok "Protocol v11 required"
-        if ! python3 -B arber_settlement.py init "$(<node/.image-id)"; then
-            warning "Setup incomplete. Resolve the issue above and rerun ./arber init before starting."
+        if python3 -B arber_settlement.py init "$(<node/.image-id)"; then
+            pending=false
         fi
     fi
     step "Checking cleanup wallet setting"
@@ -381,6 +383,11 @@ install_kit() {
         ok "Readable"
     else
         warning "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
+    fi
+    if [[ $pending == true ]]; then
+        printf '\n'
+        warning "Setup paused. No services started." "Resolve the items above and resume with ./arber init."
+        return
     fi
     printf '\nSetup finished. No services started.\n'
     printf 'Next, review node/.env, run ./arber check, then ./arber doctor.\n'
@@ -416,7 +423,7 @@ upgrade_image() {
         fail "Legacy JSON settings require manual migration. Follow the upgrade instructions in README.md."
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null ||
         fail "Install Python 3.8 or newer and retry."
-    [[ -r arber_upgrade.py && -r arber_setup.py && -r arber_cpu.py && -r arber_status.py && -r arber_settlement.py ]] ||
+    [[ -r arber_upgrade.py && -r arber_setup.py && -r arber_cpu.py && -r arber_status.py && -r arber_settlement.py && -r arber_launcher.py ]] ||
         fail "Restore the helper scripts in this checkout with git pull --ff-only on main."
     verify_image 2>/dev/null || fail "Restore the image matching node/.image-id and run ./arber check before upgrading."
     old_ref=$image

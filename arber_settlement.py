@@ -10,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+import arber_launcher
 from arber_cpu import validator_processes
 from arber_setup import status
 from arber_status import containers, docker
@@ -25,11 +26,15 @@ CLEANUP = "ARBER_ATA_CLEANER_DESTINATION_WALLET"
 ADDRESS = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
 PROGRAM = "B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE"
 PROJECT = "vault-mev-arber"
-FAILURES = (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, http.client.HTTPException)
+FAILURES = (EOFError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, http.client.HTTPException)
 
 
 class SetupError(ValueError):
     """Only these messages are safe for the terminal."""
+
+
+class FundingNeeded(SetupError):
+    """The simulation could not start because the trading wallet needs more SOL."""
 
 
 def confirm(message):
@@ -113,6 +118,8 @@ def launch():
         raise SetupError("Cannot find ARBER_VALIDATOR_PID. Check the validator process and retry.")
     args = []
     if processes:
+        if processes[0].stat().st_uid != os.getuid():
+            raise SetupError("Run setup as the validator user.")
         args = os.fsdecode(read_file(processes[0] / "cmdline")).rstrip("\0").split("\0")
     config = option(args, "--vault-mev-config")
     supplied = os.environ.get("ARBER_VALIDATOR_CONFIG")
@@ -122,7 +129,8 @@ def launch():
     if config and (not Path(config).is_absolute() or any(ord(c) < 32 for c in config)):
         raise SetupError("Use an absolute path for --vault-mev-config.")
     signer = option(args, "--vault-mev-priority-fee-keypair")
-    return Path(config) if config else None, Path(signer) if signer else None
+    return (Path(config) if config else None, Path(signer) if signer else None,
+            processes[0] if processes else None)
 
 
 def public_key(path):
@@ -169,6 +177,36 @@ def check_path(path, data):
         raise SetupError("Ensure Compose uses the payment public address from node/.env.")
 
 
+def generate(path):
+    if path.parent.is_symlink() or path.is_symlink() or path.exists():
+        raise SetupError("Check the keypair path. Existing keys will never be replaced.")
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if path.parent.stat().st_uid != os.getuid() or path.parent.stat().st_mode & 0o077:
+        raise SetupError(f"Set {path.parent} permissions to 0700.")
+    # link() cannot replace a concurrently installed key. Never capture a seed phrase.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        candidate = Path(tmp) / "signer.json"
+        subprocess.run(["solana-keygen", "new", "--silent", "--no-bip39-passphrase", "--outfile",
+                        str(candidate)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL, timeout=15)
+        candidate.chmod(0o600)
+        public_key(candidate)
+        os.link(candidate, path)
+    status("OK", f"Created {path}. Back it up securely.", "      ")
+
+
+def trading_payer(data, migrating):
+    if not PAYER.exists():
+        if migrating or RECORD.exists() or RECORD.is_symlink() or setting(data, PAYMENT):
+            raise SetupError("Restore the existing trading key at node/keys/payer.json with mode 0600.")
+        if not confirm("No trading payer. Generate a dedicated trading key at node/keys/payer.json?"):
+            raise SetupError("Install a dedicated trading key at node/keys/payer.json with mode 0600 and retry.")
+        generate(PAYER)
+    payer = public_key(PAYER)
+    status("OK", "Trading wallet (fund this address) " + payer, "      ")
+    return payer
+
+
 def keypair(payer, data, running_key, active):
     if RECORD.is_symlink():
         raise SetupError("Restore node/.settlement.json as a regular file before setup.")
@@ -190,22 +228,12 @@ def keypair(payer, data, running_key, active):
     if not path.exists():
         if paths or configured or active:
             raise SetupError("Payment key missing. Restore the existing signer. No replacement was generated.")
-        if path.parent.is_symlink():
-            raise SetupError("Use a private validator-keys directory without symlinks.")
+        print("      The validator needs its own payment signer outside Docker.")
+        print("      Setup can fund it from the trading wallet to exactly the cluster rent minimum.")
+        print("      Never send working SOL to the payment address.")
         if not confirm("Generate a dedicated payment keypair on this host?"):
             raise SetupError("Run ./arber init interactively or supply ARBER_PRIORITY_FEE_KEYPAIR on the host.")
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        if path.parent.stat().st_uid != os.getuid() or path.parent.stat().st_mode & 0o077:
-            raise SetupError("Set node/validator-keys permissions to 0700.")
-        # Publish only a complete file. link() cannot replace a concurrently installed key.
-        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
-            candidate = Path(tmp) / "signer.json"
-            subprocess.run(["solana-keygen", "new", "--silent", "--no-bip39-passphrase", "--outfile",
-                            str(candidate)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           stdin=subprocess.DEVNULL, timeout=15)
-            candidate.chmod(0o600)
-            public_key(candidate)
-            os.link(candidate, path)
+        generate(path)
         fresh = True
     payment = public_key(path)
     if payment in (payer, setting(data, CLEANUP)):
@@ -241,6 +269,10 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         return json.loads(result.stdout)
     except subprocess.CalledProcessError as err:
         # Only known hints. Do not copy Docker, RPC or application output to the terminal.
+        if action == "prepare" and any(marker in err.stderr for marker in (
+                "Fund the trading wallet first", "Trading wallet needs SOL", "Leave trading SOL",
+                "Insufficient trading wallet balance")):
+            raise FundingNeeded("Add SOL to the trading wallet for rent, fees and working funds.")
         for marker, hint in (
             ("off rent", "Stop Arber and reconcile the payment reserve after outstanding blockhashes expire."),
             ("system account", "Check account ownership. The payment wallet must be a plain system account."),
@@ -314,63 +346,88 @@ def configure(profile, record, config, mode):
     else:
         raise SetupError("Unsupported Vault index format. Use a matching validator.")
     output = NODE / "vault-mev.generated.json"
-    # This file may already be the active validator config, including local edits.
-    # Always merge an existing file explicitly and preserve a private backup.
-    if not config and output.exists():
-        config = output.absolute()
-    if config and config.resolve() == output.resolve():
-        output = NODE / "vault-mev.proposed.json"
     if output.is_symlink():
         raise SetupError("Restore the generated validator file as a regular file.")
-    if output.exists() and read_file(output) != encode(generated):
-        fd, name = tempfile.mkstemp(prefix="vault-mev.proposed-", suffix=".json", dir=NODE)
-        os.close(fd)
-        output = Path(name)
-    if not output.exists() or not output.stat().st_size:
-        save(output, encode(generated))
-    print("      Validator settings (merge into the existing service)")
+    # An operator may have adopted the generated JSON as the active config.
+    # Preserve edits there and stage a separate proposal for manual merges.
+    if not config and output.exists():
+        config = output.absolute()
+    payload = encode(generated)
+    if output.exists() and read_file(output) != payload:
+        output = NODE / "vault-mev.proposed.json"
+        if output.is_symlink():
+            raise SetupError("Restore the proposed validator file as a regular file.")
+        if output.exists() and read_file(output) != payload:
+            fd, name = tempfile.mkstemp(prefix="vault-mev.proposed-", suffix=".json", dir=NODE)
+            with os.fdopen(fd, "wb") as saved:
+                saved.write(payload)
+            output = Path(name)
+    if not output.exists() and (not config or config.resolve() != output.resolve()):
+        with output.open("xb") as new:
+            os.fchmod(new.fileno(), 0o600)
+            new.write(payload)
+    print("      Required validator settings")
     print("      --vault-mev-config", shlex.quote(str((config or output).absolute())))
     print("      --vault-mev-priority-fee-keypair", shlex.quote(record["path"]))
     print("      VAULT_MEV_PROGRAM_ID=" + profile["program"])
     print("      Back up the payment signer securely. Never mount it in Docker.")
     if not config:
-        return
+        return output.absolute(), False
+    if not config.exists() and not config.is_symlink():
+        if confirm("Create the missing validator JSON file at the path above?"):
+            with config.open("xb") as new:
+                os.fchmod(new.fileno(), 0o600)
+                new.write(payload)
+            return config, True
+        return None, False
     try:
-        if config.is_symlink() or config.stat().st_uid != os.getuid() or not config.is_file():
+        if (config.is_symlink() or config.stat().st_uid != os.getuid() or not config.is_file()
+                or config.stat().st_nlink != 1):
             raise ValueError
         raw = read_file(config)
         parsed = json.loads(raw, object_pairs_hook=unique_object)
-        if not isinstance(parsed, dict) or "ipc_control_path" not in parsed:
+        if not isinstance(parsed, dict):
             raise ValueError
         updated = merge(parsed, generated)
     except SetupError as exc:
         status("WARNING", f"{exc} Merge {output} manually.", "      ")
-        return
+        return None, False
     except (OSError, ValueError, TypeError, AttributeError):
         status("WARNING", f"Merge {output} manually. Preserve unrelated validator settings.", "      ")
-        return
+        return None, False
     if updated != parsed and confirm("Back up and merge the generated IPC and index settings into the file above?"):
         fd, backup = tempfile.mkstemp(prefix=config.name + ".before-arber-", dir=config.parent)
         with os.fdopen(fd, "wb") as saved:
             saved.write(raw)
         save(config, encode(updated), raw)
         status("OK", "Merged. Backup " + shlex.quote(backup) + ". Restart the validator during maintenance.", "      ")
-    elif updated != parsed:
+        return config, True
+    if updated != parsed:
         status("WARNING", f"Merge {output} manually before the validator restart.", "      ")
+        return None, False
+    status("OK", "Validator IPC and discovery settings already match.", "      ")
+    return config, False
 
 
-def provision(image, data, record):
+def provision(image, data, record, genesis=None):
     fresh = record["state"] == "fresh"
     result = invoke(image, record["payer"], "prepare", data, fresh)
+    if genesis is not None and result.get("genesis") != genesis:
+        raise SetupError("RPC cluster changed. Check the validator before retrying.")
     if not result["ready"]:
+        if (result["payer"] != record["payer"] or result["payment"] != record["payment"]
+                or (result["funding"] and (not fresh or result["funding"] != result["reserve"]))):
+            raise SetupError("Unexpected setup recipient or reserve. No SOL sent.")
         print("      Local RPC http://127.0.0.1:8899   Genesis", result["genesis"])
         print("      Trading wallet and fee payer", result["payer"])
-        print("      Payment wallet", result["payment"], " funding", result["funding"], "lamports")
+        print("      Payment wallet", result["payment"], " funding", amount(result["funding"]))
         print("      Snapshot", result["snapshot"], " rent", result["snapshotRent"], "lamports")
         print("      WSOL account", result["wsol"], " rent", result["wsolRent"], "lamports")
-        print(f"      Fee {result['fee']} lamports. Total {result['total']} lamports in SOL.")
+        print("      Fee", amount(result["fee"]), "   Total from trading wallet", amount(result["total"]))
         if not confirm("Simulation passed. Sign and send this one setup transaction from the trading wallet?"):
             raise SetupError("No SOL sent. Rerun interactively to complete account setup.")
+        if not service_matches(service_status(), record["payment"]):
+            raise SetupError("Validator configuration changed. No SOL sent. Recheck the signer and program.")
         # Disable funding retries before submission. A timeout is not proof of failure.
         record["state"] = "submitted"
         save(RECORD, encode(record))
@@ -389,44 +446,143 @@ def provision(image, data, record):
     return result
 
 
-def prepare(image, data, migrating=False, running=False):
-    original = data
-    if not PAYER.is_file():
-        raise SetupError("Install the dedicated trading key at node/keys/payer.json with mode 0600 and retry.")
-    payer = public_key(PAYER)
-    config, signer = launch()
+def service_status():
     try:
         live = rpc("getVaultMevStatus")
     except FAILURES:
-        live = {}
+        return {}
     if not isinstance(live, dict):
         raise SetupError("Malformed validator status. Check the local RPC endpoint.")
+    return live
+
+
+def ready_for_setup(profile):
+    try:
+        if rpc("getHealth") != "ok":
+            return False
+        rules = [{key: value for key, value in rule.items() if key != "protected"}
+                 for rule in profile["program_accounts"]]
+        coverage = rpc("getVaultMevProgramAccountsStatus", [rules])["covered"]
+        return bool(rules) and len(coverage) == len(rules) and all(value is True for value in coverage)
+    except FAILURES:
+        return False
+
+
+def wait_for_service(record, process, changed, profile):
+    # A running service may still report the old settings after a successful disk edit.
+    while True:
+        live = service_status()
+        if live.get("priorityFeeWallet") and live["priorityFeeWallet"] != record["payment"]:
+            raise SetupError("Loaded signer changed. Reconcile the validator settings before continuing.")
+        if (not changed or not process or not process.exists()) and service_matches(live, record["payment"]):
+            if ready_for_setup(profile):
+                status("OK", "Validator v11, payment signer, program, RPC health and index coverage verified.", "      ")
+                return
+        status("WARNING", "Validator changes pending. No SOL sent.", "      ")
+        if service_matches(live, record["payment"]) and not changed:
+            print("      Check RPC health, wait for catch-up and verify the generated discovery rules.")
+        else:
+            print("      Check the settings above. Restart the validator during maintenance and wait for catch-up.")
+        if not confirm("Recheck now after the manual restart? Choose no to resume later with ./arber init."):
+            raise SetupError("Setup paused. Rerun ./arber init after the validator is ready.")
+
+
+def amount(lamports):
+    if type(lamports) is not int or not 0 <= lamports < 2**64:
+        raise SetupError("Invalid lamport amount. Check local RPC before funding.")
+    whole, part = divmod(lamports, 1_000_000_000)
+    return f"{whole}.{part:09d} SOL ({lamports:,} lamports)"
+
+
+def funding_guide(record):
+    # Advisory only. The image rechecks account ownership, rent, fees and simulation.
+    confirmed = {"commitment": "confirmed"}
+    rent = rpc("getMinimumBalanceForRentExemption", [0, confirmed])
+    genesis = rpc("getGenesisHash")
+    if not isinstance(genesis, str) or not ADDRESS.fullmatch(genesis) or not rent:
+        raise SetupError("Cannot verify cluster or rent. Check the validator RPC.")
+    print("      Local RPC http://127.0.0.1:8899   Genesis", genesis)
+    print("      Payment reserve required", amount(rent))
+    payment = rpc("getBalance", [record["payment"], confirmed])["value"]
+    print("      Current payment balance", amount(payment))
+    if payment == rent and record["state"] == "fresh":
+        # A deposit observed outside setup must never be treated as a brand-new signer again.
+        record["state"] = "existing"
+        save(RECORD, encode(record))
+    if payment != rent:
+        if record["state"] != "fresh" or payment != 0:
+            raise SetupError("Payment reserve off rent. No automatic top-up. Check transaction history and "
+                             "reconcile the existing signer before retrying.")
+        print("      The simulated setup will include this reserve. Do not send SOL to the payment wallet.")
+    while True:
+        balance = rpc("getBalance", [record["payer"], confirmed])["value"]
+        print("      Trading balance", amount(balance))
+        if balance > rent + (rent if payment == 0 else 0):
+            return genesis
+        print("      Send SOL from your own wallet to the trading address on this cluster")
+        print("      " + record["payer"])
+        # Current v11 snapshot and SPL Token account sizes. These estimates
+        # never determine a transfer. The image simulates the actual costs.
+        estimate = rent + (rent if payment == 0 else 0)
+        for size in (73, 165):
+            extra = rpc("getMinimumBalanceForRentExemption", [size, confirmed])
+            amount(extra)
+            estimate += extra
+        print("      Budget", amount(estimate), "for rent if all setup accounts are new.")
+        print("      Leave additional SOL for fees and trading. Existing accounts are skipped.")
+        if not confirm("Recheck the trading balance now? Choose no to resume later with ./arber init."):
+            raise SetupError("Funding pending. Rerun ./arber init after funding the trading wallet.")
+
+
+def prepare(image, data, migrating=False, running=False):
+    original = data
+    config, signer, process = launch()
+    live = service_status()
     mode = live.get("indexConfig") or os.environ.get("ARBER_VALIDATOR_INDEX_CONFIG", "program_accounts")
+    payer = trading_payer(data, migrating)
     profile = invoke(image, payer, "profile")
     if profile["payer"] != payer or profile["program"] != PROGRAM or profile["protocol"] != 11:
         raise SetupError("Unexpected settlement program, payer or protocol. Check the release.")
     record = keypair(payer, data, signer, live.get("priorityFeeWallet"))
     status("OK", "Payment public address " + record["payment"], "      ")
-    configure(profile, record, config, mode)
     data = setting(data, PAYMENT, record["payment"])
-    if not setting(data, CLEANUP) and not migrating and sys.stdin.isatty():
+    if not migrating and sys.stdin.isatty() and not ADDRESS.fullmatch(setting(data, CLEANUP)):
         address = input("      Public cleanup destination (Enter to configure later) ").strip()
         if ADDRESS.fullmatch(address) and address not in (payer, record["payment"]):
             data = setting(data, CLEANUP, address)
     if not migrating and data != original:
         save(ENV, data, original)
+    target, changed = configure(profile, record, config, mode)
+    if target and not service_matches(live, record["payment"]):
+        edited = arber_launcher.configure(process, target, Path(record["path"]), PROGRAM, confirm)
+        if not edited:
+            status("WARNING", "Check the launch flags and program above before the next validator restart.", "      ")
+            print("      Check --full-rpc-api on 127.0.0.1:8899. See README.md for manual setup.")
+        changed |= edited
     if not ADDRESS.fullmatch(setting(data, CLEANUP)) or setting(data, CLEANUP) in (payer, record["payment"]):
         raise SetupError(f"Set {CLEANUP} to a distinct public address in node/.env and retry.")
     if running:
         raise SetupError("Migration prepared. Stop Arber with ./arber stop before upgrading the validator. "
                          "After restart and catch-up, rerun ./arber upgrade.")
-    if migrating and not service_matches(live, record["payment"]):
-        raise SetupError("No SOL sent. Upgrade the validator, apply the signer and program above, and restart. "
-                         "The local getVaultMevStatus must confirm the v11 settings before migration.")
-    result = provision(image, data, record)
+    if not target and not (service_matches(live, record["payment"]) and ready_for_setup(profile)):
+        raise SetupError("No SOL sent. Finish validator configuration and retry.")
+    if migrating:
+        if changed or not service_matches(live, record["payment"]):
+            raise SetupError("No SOL sent. Upgrade the validator, apply the signer and program above, and restart. "
+                             "The local getVaultMevStatus must confirm the v11 settings before migration.")
+    else:
+        wait_for_service(record, process, changed, profile)
+    while True:
+        genesis = funding_guide(record) if not migrating else None
+        try:
+            result = provision(image, data, record, genesis)
+            break
+        except FundingNeeded as exc:
+            if migrating or not confirm(f"{exc} Recheck after funding {payer}?"):
+                raise
     status("OK", f"Payment reserve {result['reserve']} lamports, snapshot and WSOL account ready", "      ")
     if not migrating:
-        print("      Apply the settings above. After any validator restart and catch-up, run ./arber doctor.")
+        preflight(image, data)
     return data
 
 
@@ -460,8 +616,12 @@ def main(action, image):
             preflight(image, data)
         return 0
     except FAILURES as exc:
-        print(str(exc) if isinstance(exc, SetupError) else
-              "Check Docker, solana-keygen, local RPC and setup file permissions. Rerun ./arber init.")
+        message = (str(exc) if isinstance(exc, SetupError) else
+                   "Check Docker, solana-keygen, local RPC and setup file permissions. Rerun ./arber init.")
+        if action == "init":
+            status("WARNING", message, "      ")
+        else:
+            print(message)
         return 1
 
 

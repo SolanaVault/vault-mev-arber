@@ -11,19 +11,23 @@ Already running v0.3.12? Follow [the migration steps](#migrate-from-v0312).
 
 ## Quickstart
 
-For a new installation, run the commands on your Linux AMD64 validator host
-as the **validator user**.
+1. Run a Vault MEV v11 validator from [SolanaVault/jito-solana](https://github.com/SolanaVault/jito-solana),
+   for example [`vault/v4.5.1-jito`](https://github.com/SolanaVault/jito-solana/tree/vault/v4.5.1-jito).
+2. Install [Docker Engine](https://docs.docker.com/engine/install/) with Compose v2 or newer,
+   Git and `solana-keygen` on the same Linux AMD64 host.
+3. As the **validator user**, copy and paste these commands.
 
-1. Make sure your validator uses a Vault MEV v11 branch of
-   [SolanaVault/jito-solana](https://github.com/SolanaVault/jito-solana),
-   such as [`vault/v4.5.1-jito`](https://github.com/SolanaVault/jito-solana/tree/vault/v4.5.1-jito).
-2. Install [Docker Engine](https://docs.docker.com/engine/install/) with Docker Compose v2 or newer.
-3. Clone this repository with `git clone https://github.com/SolanaVault/vault-mev-arber.git`.
-4. Run `cd vault-mev-arber`.
-5. Run `./arber init` and follow the prompts.
+```sh
+git clone https://github.com/SolanaVault/vault-mev-arber.git
+cd vault-mev-arber
+./arber init
+```
 
-A missing payer warning is expected on the first run. Follow the
-[wallet setup steps](#1-install-the-release), then rerun `./arber init --skip-cpu`.
+Follow the prompts to set up the wallets and validator. **Fund the trading
+wallet.** The installer can fund the separate payment wallet to exactly the
+rent minimum after your approval. If a validator restart is needed, restart
+it manually during maintenance, then continue in the same terminal or rerun
+`./arber init`. Setup never starts trading.
 
 ## Before you start
 
@@ -42,12 +46,6 @@ A missing payer warning is expected on the first run. Follow the
   ledger. Only one bot can own the validator control connection at a time.
 
 ## 1. Install the release
-
-```sh
-git clone https://github.com/SolanaVault/vault-mev-arber.git
-cd vault-mev-arber
-./arber init
-```
 
 `./arber init` selects the latest GitHub release, downloads `arber.tar` and
 verifies its SHA-256 checksum before loading it into Docker as `arber:X.Y.Z`.
@@ -72,16 +70,22 @@ or set `NO_COLOR=1` for any of the three commands to disable color in a terminal
 2. With the validator running, review the recommended Arber CPU masks. Approve
    to test them in Docker and save them in `node/.env`. The installer never
    changes the validator's CPU affinity or starts or restarts any service.
-
-3. On the first run, stop at the missing payer warning. Install a dedicated,
-   funded trading key as `node/keys/payer.json` with mode 0600. Set
-   `ARBER_ATA_CLEANER_DESTINATION_WALLET` in `node/.env` or enter the public
-   address at the next prompt. Use distinct trading, validator identity,
-   cleanup and payment addresses. Leave SOL with the trader for rent and fees.
-4. Run `./arber init --skip-cpu` again. It keeps the installed image and
-   existing files, derives the trading address and prepares settlement.
-   Apply the [validator settings](#2-connect-the-local-validator) it prints.
-   If local RPC isn't ready, finish that step and rerun the command.
+3. Approve creating a dedicated trading payer, or use an existing one at
+   `node/keys/payer.json` with mode 0600. To install your own key, decline
+   creation, put the file in place and rerun `./arber init`. Never paste a
+   secret key or seed phrase into a prompt.
+4. Approve creating the validator's payment signer if one is missing. Back up
+   both keys securely. Enter a separate **public** address you control for
+   token cleanup. Use distinct trading, validator, cleanup and payment addresses.
+5. Review the [validator changes](#2-connect-the-local-validator). Approve
+   each edit separately. If needed, perform a manual restart and wait for
+   catch-up. Answer yes to recheck, or decline and resume later with
+   `./arber init`. The installer keeps the image, keys and saved settings.
+6. Fund the **trading wallet** on the displayed cluster from your own wallet.
+   Allow for account rent, fees and working SOL. Recheck the balance, then
+   review the simulated costs and addresses before approving any transfer.
+   Setup checks the reserve, snapshot, wrapped SOL account, unwrap simulation
+   and discovery rules before reporting success.
 
 ### Payment wallet and setup transaction
 
@@ -114,8 +118,8 @@ restoring the reserve. After a timeout, check the trading wallet's recent
 transactions and rerun setup. It won't automatically fund an existing or
 previously submitted address.
 
-Without a terminal, setup reports recommendations and leaves host directories
-and CPU settings unchanged. Put these optional flags before a version,
+Without a terminal, setup leaves wallet and validator changes pending.
+Put these optional flags before a version,
 `--registry` or `--local`.
 
 | Option | Effect |
@@ -231,12 +235,30 @@ Without systemd, create `/run/arber-ipc` as root:root with mode 0755 and its
 Repeat this at every boot before the validator starts.
 
 **Validator settings** come from the image and your trading public key.
-Use the paths printed by setup. It discovers the running validator's config
-or accepts `ARBER_VALIDATOR_CONFIG=/absolute/path/to/vault-mev.json` on the host.
-For an existing JSON file, approve the backup and merge or merge the generated
-file manually. Preserve unrelated settings. JSON5 needs a manual merge.
-For a new service use `node/vault-mev.generated.json` directly.
-Use the two flags below with your actual absolute paths.
+`./arber init` finds the running validator's config or accepts
+`ARBER_VALIDATOR_CONFIG=/absolute/path/to/vault-mev.json` on the host.
+It offers to back up and merge existing JSON, preserving unrelated settings.
+For a new service it generates `node/vault-mev.generated.json`.
+
+If the validator does not report the expected payment signer and settlement
+program, setup also offers to configure the launcher.
+
+- **Direct systemd service.** For a matching validator user, main PID and
+  simple launch command, approve using sudo to install
+  `/etc/systemd/system/<unit>.d/90-arber.conf` and reload systemd. The
+  original unit stays intact. If flags are missing, the drop-in repeats the
+  original command with those flags added. Review it when changing the base
+  command. To undo, remove only this drop-in and run `sudo systemctl daemon-reload`.
+- **Shell script.** Setup can detect a simple systemd wrapper or ask for
+  its absolute path. You can also set `ARBER_VALIDATOR_LAUNCHER` on the host.
+  Review the prompt to back up and update a validator-owned Bash or sh
+  script with a single literal validator command. Existing `taskset` arguments
+  stay in place. Restore the printed backup with the original executable
+  permissions to undo the change.
+- **Manual setup.** For JSON5, dynamic commands, conflicting paths or
+  unsupported services, follow the printed instructions. Preserve other
+  settings and merge the generated IPC and index rules. Use the two flags
+  below with your actual absolute paths.
 
 ```sh
 --vault-mev-config /absolute/path/to/vault-mev.json

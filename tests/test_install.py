@@ -32,7 +32,7 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py", "arber_status.py",
-                     "arber_upgrade.py", "arber_settlement.py"):
+                     "arber_upgrade.py", "arber_settlement.py", "arber_launcher.py"):
             shutil.copy(Path(__file__).resolve().parents[1] / name, self.root)
         self.checksum = hashlib.sha256(b"archive").hexdigest() + "  arber.tar"
         self.stub("id", "echo 1000")
@@ -213,7 +213,7 @@ class InstallTests(unittest.TestCase):
         self.upgrade_fixture("arber:0.3.12")
         # Isolate this subprocess test from any real validator running on the test host.
         with (self.root / "arber_settlement.py").open("a") as helper:
-            helper.write("\nlaunch = lambda: (None, None)\n"
+            helper.write("\nlaunch = lambda: (None, None, None)\n"
                          "def rpc(method):\n"
                          "    if os.environ.get('OLD_VALIDATOR'): return {}\n"
                          "    return dict(enabled=True, protocolVersion=11, settlementProgram=PROGRAM,\n"
@@ -256,6 +256,111 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn("--mount", calls)
         for path in (payment, self.node / "keys/payer.json", self.node / "data/journal"):
             self.assertEqual(path.read_bytes(), b"fixture")
+
+    def test_paired_fresh_init_pauses_resumes_and_never_restarts(self):
+        # Exercise the actual CLI and prompts using synthetic keygen, image and RPC.
+        payer = "FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z"
+        payment = "6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH"
+        cleanup = "So11111111111111111111111111111111111111112"
+        launcher = self.root / "validator.sh"
+        launcher.write_text("#!/bin/bash\nexec taskset -c 1-3 /opt/agave-validator --ledger /ledger\n")
+        launcher.chmod(0o700)
+        helper = self.root / "arber_settlement.py"
+        stub = """
+launch = lambda: (None, None, None)
+def rpc(method, params=()):
+    if method == 'getVaultMevStatus':
+        if not Path('restarted').exists():
+            return dict(enabled=False)
+        return dict(enabled=True, protocolVersion=11, settlementProgram=PROGRAM,
+                    priorityFeeWallet=os.environ['TEST_PAYMENT'])
+    if method == 'getHealth':
+        return 'ok'
+    if method == 'getVaultMevProgramAccountsStatus':
+        return dict(covered=[True])
+    if method == 'getGenesisHash':
+        return PROGRAM
+    if method == 'getMinimumBalanceForRentExemption':
+        return 100
+    if method == 'getBalance':
+        if params[0] == os.environ['TEST_PAYMENT']:
+            return dict(value=100 if Path('funded').exists() else 0)
+        return dict(value=10000 if Path('deposited').exists() else 0)
+    raise AssertionError(method)
+
+def invoke(image, payer, action, data=None, fresh=False, approval=None):
+    if action == 'profile':
+        return dict(payer=payer, program=PROGRAM, protocol=11, program_accounts=[dict(
+                    program=PROGRAM, protected=True, partition_pubkey_offset=None)])
+    if action == 'prepare' and fresh:
+        return dict(ready=False, genesis=PROGRAM, payer=payer, payment=os.environ['TEST_PAYMENT'],
+                    approval=PROGRAM, reserve=100, fee=1, total=301, snapshot='PDA',
+                    wsol='ATA', snapshotRent=100, wsolRent=100, funding=100)
+    if action == 'apply':
+        assert fresh and approval == PROGRAM
+        Path('funded').touch(exist_ok=False)
+    if action == 'preflight':
+        return dict(history=True, rules=1)
+    return dict(ready=True, genesis=PROGRAM, reserve=100)
+"""
+        helper.write_text(helper.read_text().replace('if __name__ == "__main__":', stub + '\nif __name__ == "__main__":'))
+        self.stub("solana-keygen", """
+            if [[ $1 == new ]]; then
+                echo 'synthetic secret' > "${!#}"
+                echo 'synthetic secret'
+            elif [[ $2 == */keys/* ]]; then echo "$TEST_PAYER"
+            else echo "$TEST_PAYMENT"; fi
+        """)
+        docker = self.root / "docker"
+        docker.write_text(docker.read_text().replace('echo "<no value>"', 'echo 2')
+                          .replace('case "$1 $2" in', r'''case "$1 $2" in
+                "container ls") exit 0 ;;
+                "compose --env-file")
+                    if [[ $* == *"--format json"* ]]; then
+                        printf '{"services":{"arber":{"environment":{"ARBER_VAULT_MEV_PRIORITY_FEE_WALLET":"%s"},"volumes":[{"type":"bind","source":"%s/node/keys","target":"/run/secrets/arber","read_only":true}]}}}\n' "$TEST_PAYMENT" "$PWD"
+                    fi ;;
+''').replace('echo ARBER_IMAGE=arber > "$3/.env.example"',
+             'printf "ARBER_IMAGE=arber\\nARBER_VAULT_MEV_PRIORITY_FEE_WALLET=\\n" > "$3/.env.example"'))
+
+        def run(*answers):
+            master, slave = os.openpty()
+            try:
+                os.write(master, ("\n".join(answers) + "\n").encode())
+                return self.cli("init", "--skip-ipc", "--skip-cpu", stdin=slave, TEST_PAYER=payer,
+                                TEST_PAYMENT=payment, ARBER_VALIDATOR_LAUNCHER=str(launcher))
+            finally:
+                os.close(master)
+                os.close(slave)
+
+        calls = self.cli("init", "--skip-ipc", "--skip-cpu", "--yes")
+        self.assertIn("Setup paused", self.output)
+        self.assertNotIn("solana-keygen new", calls)
+        calls = run("yes", "yes", cleanup, "yes", "no")
+        self.assertIn("manual restart", self.output)
+        self.assertNotIn("synthetic secret", self.output)
+        self.assertEqual(calls.count("solana-keygen new"), 2)
+        self.assertIn("--vault-mev-priority-fee-keypair", launcher.read_text())
+        self.assertIn("taskset -c 1-3", launcher.read_text())
+        self.assertFalse((self.root / "funded").exists())
+        (self.root / "restarted").touch()
+        run("no")
+        self.assertIn("Send SOL", self.output)
+        self.assertIn(payer, self.output)
+        self.assertIn("0.000000100 SOL", self.output)
+        (self.root / "deposited").touch()
+        run("no")
+        self.assertIn("Simulation passed", self.output)
+        self.assertFalse((self.root / "funded").exists())
+        run("yes")
+        self.assertTrue((self.root / "funded").exists())
+        self.assertIn("Vault index covers all 1", self.output)
+        self.assertIn("Setup finished", self.output)
+        calls = run("no")
+        self.assertIn("Setup finished", self.output)
+        self.assertEqual(calls.count("solana-keygen new"), 2)
+        self.assertNotIn("sudo ", calls)
+        self.assertNotIn(" up -d", calls)
+        self.assertEqual(calls.count("docker image load"), 1)
 
     def test_upgrade_preserves_installation_and_stays_stopped(self):
         self.upgrade_fixture()
