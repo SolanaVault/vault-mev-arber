@@ -46,6 +46,8 @@ For shared RPC, keep existing clients connected and allow local access on ports 
 
 If settings changed, **restart the validator manually**, wait for catch-up and rerun
 `./arber init`. Run `./arber doctor` and resolve any errors before starting.
+It offers to fix socket directories, CPU placement and validator or wallet settings
+with your approval, then rechecks. Use `./arber doctor --check-only` to skip prompts.
 
 **Starting Arber enables live trading** and pays net arbitrage gains as priority fees.
 

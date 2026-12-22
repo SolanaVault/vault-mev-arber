@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -834,15 +835,21 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertNotIn("curl ", calls)
         self.assertNotIn("docker pull", calls)
 
-    def installed_host(self):
+    def installed_host(self, paired=False):
         self.linux_host()
-        self.stub("uname", "echo 'Linux x86_64'")
+        if paired:
+            self.wallets = self.paired_fixture()
+        self.stub("uname", """if [[ $1 == -sm ]]; then echo 'Linux x86_64'; else echo Linux; fi""")
         self.stub("python3", r"""
+            if [[ $1 == -c || $2 == arber_setup.py || ( $2 == arber_settlement.py && -f validator.sh ) ]]; then
+                exec "REAL_PYTHON" "$@"
+            fi
             case "$2" in
                 arber_validator.py)
                     case "$3" in
                         launch)
                             echo "Validator PID 42"
+                            if [[ -n ${UNVERIFIED:-} ]]; then echo "Check validator UID."; exit 4; fi
                             if [[ -n ${LAUNCH_WARNING:-} ]]; then echo "Check --rpc-port 8899."; exit 3; fi ;;
                         ipc)
                             if [[ -n ${IPC_ERROR:-} ]]; then echo "Run ./arber init."; exit 1; fi ;;
@@ -853,23 +860,155 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
                     esac ;;
                 arber_settlement.py)
                     if [[ $3 == coverage ]]; then
-                        if [[ -n ${GAP:-} ]]; then echo "Only 28/29 queries covered."; exit 1; fi
+                        if [[ -n ${GAP:-} ]]; then echo "Only 28/29 queries covered."; exit 3; fi
                         echo "All 29 image queries covered by the running validator"
                     elif [[ $3 == preflight ]]; then echo "Settlement ready"
                     else exit 97; fi ;;
                 arber_cpu.py)
                     cat >/dev/null
-                    if [[ -n ${CPU_ERROR:-} ]]; then echo "CPU outside allowed mask." >&2; exit 1; fi
+                    if [[ -n ${CPU_ERROR:-} ]] && ! grep -q '^ARBER_ALLOWED_CPUS=1-3$' node/.env; then
+                        echo "CPU outside allowed mask." >&2; exit 1
+                    fi
                     echo "2-4,9"
                     if [[ -n ${CPU_WARNING:-} ]]; then echo "Shared SMT siblings."; exit 3; fi ;;
                 *) exit 99 ;;
             esac
-        """)
+        """.replace("REAL_PYTHON", sys.executable))
         self.cli("init", "--skip-ipc", "--skip-cpu")
+        self.rule.write_bytes((self.root / "node/arber-ipc.conf").read_bytes())
         for directory in ("validator", "bot"):
             (self.root / "run/arber-ipc" / directory).mkdir(parents=True)
-        (self.root / "node/keys/payer.json").write_text("placeholder")
+        if not paired:
+            (self.root / "node/keys/payer.json").write_text("placeholder")
         (self.root / "calls").write_text("")
+
+    def doctor_reply(self, *answers, args=(), **settings):
+        master, slave = os.openpty()
+        try:
+            os.write(master, ("\n".join(answers) + "\n").encode())
+            return self.cli("doctor", *args, stdin=slave, terminal=True, **settings)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_doctor_approves_ipc_repair_only_and_rechecks_once(self):
+        self.installed_host()
+        group = "1000:988:700"
+        control = self.root / "run/arber-ipc/validator/control"
+        control.write_text("active")
+        inode = control.stat().st_ino
+        for calls in (self.cli("doctor", OWNER=group, ok=False),
+                      self.doctor_reply("yes", args=("--check-only",), OWNER=group, ok=False),
+                      self.doctor_reply("yes", UNVERIFIED="1", OWNER=group, ok=False),
+                      self.doctor_reply("yes", args=("--yes",), OWNER=group, ok=False)):
+            self.assertNotIn("sudo ", calls)
+        calls = self.doctor_reply("", OWNER=group, ok=False)
+        self.assertIn("1000:988:700, expected 1000:1000:700", self.output)
+        self.assertIn("IPC unchanged", self.output)
+        self.assertNotIn("Rechecking", self.output)
+        self.assertNotIn("sudo ", calls)
+        (self.root / "calls").write_text("")
+        calls = self.doctor_reply("yes", OWNER=group)
+        self.assertEqual(self.output.count("correct IPC directory ownership"), 1)
+        self.assertEqual(self.output.count("Rechecking"), 1)
+        self.assertIn("All checks passed", self.output)
+        self.assertEqual(calls.count("sudo systemd-tmpfiles"), 1)
+        self.assertEqual(calls.count("arber_validator.py launch"), 2)
+        self.assertEqual(calls.count("arber-probe"), 1)
+        self.assertEqual(control.stat().st_ino, inode)
+        self.assertEqual(control.read_text(), "active")
+        self.assertNotIn("arber_setup.py", calls)
+        self.assertNotIn(" up -d", calls)
+
+    def test_doctor_checks_ipc_repair_failure_and_refuses_custom_rules(self):
+        self.installed_host()
+        calls = self.doctor_reply("y", OWNER="1000:988:700", DENIED="1", ok=False)
+        self.assertEqual(calls.count("sudo "), 1)
+        self.assertIn("Cannot configure IPC directories", self.output)
+        self.assertEqual(self.output.count("Errors 1"), 2)
+        self.assertNotIn("All checks passed", self.output)
+        self.rule.write_text("custom rule\n")
+        (self.root / "calls").write_text("")
+        calls = self.doctor_reply("y", ok=False)
+        self.assertIn("Refusing to overwrite", self.output)
+        self.assertIn("Checking CPU placement", self.output)
+        self.assertNotIn("Optional repairs", self.output)
+        self.assertNotIn("sudo ", calls)
+        self.assertEqual(self.rule.read_text(), "custom rule\n")
+
+    def test_doctor_repairs_missing_boot_rule_but_keeps_live_faults_visible(self):
+        self.installed_host()
+        self.rule.unlink()
+        calls = self.doctor_reply("y", RPC_ERROR="1", ok=False)
+        self.assertIn("Missing boot rule", self.output)
+        self.assertIn("sudo install ", calls)
+        self.assertEqual(self.rule.read_bytes(), (self.root / "node/arber-ipc.conf").read_bytes())
+        self.assertIn("Warnings 0    Errors 1", self.output)
+        self.assertNotIn("All checks passed", self.output)
+        calls = self.doctor_reply("yes", RPC_ERROR="1", IPC_ERROR="1", ok=False)
+        self.assertNotIn("Optional repairs", self.output)
+        self.assertEqual(calls.count("sudo install "), 1)
+
+    def test_doctor_cpu_plan_needs_separate_approval_and_backs_up_settings(self):
+        self.installed_host()
+        helper = self.root / "arber_setup.py"
+        stub = """
+def inspect_host(show=True):
+    return {ALLOWED:"1-3", APP:"1", QUOTE:"2", UPDATE:"3", WORKERS:"1"}, {"42":{0}}
+
+def verify_plan(*args):
+    pass
+"""
+        helper.write_text(helper.read_text().replace('if __name__ == "__main__":', stub + '\nif __name__ == "__main__":'))
+        env = self.root / "node/.env"
+        original = env.read_bytes()
+        self.doctor_reply("yes", "no", OWNER="1000:988:700", CPU_ERROR="1", ok=False)
+        self.assertIn("Save this plan in node/.env?", self.output)
+        self.assertIn("CPU settings unchanged", self.output)
+        self.assertEqual(env.read_bytes(), original)
+        self.assertTrue((self.root / "ipc-fixed").exists())
+        self.doctor_reply("", CPU_ERROR="1", ok=False)
+        self.assertNotIn("Rechecking", self.output)
+        self.assertEqual(env.read_bytes(), original)
+        self.doctor_reply("yes", CPU_ERROR="1")
+        self.assertIn("All checks passed", self.output)
+        self.assertIn("ARBER_ALLOWED_CPUS=1-3", env.read_text())
+        backup, = env.parent.glob(".env.before-cpu-*")
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_doctor_prepares_wallet_and_validator_only_with_approval(self):
+        self.installed_host(paired=True)
+        payer, payment, cleanup, launcher = self.wallets
+        config = self.root / "vault-mev.json"
+        original = b'{"ipc_control_path":"/old/control","metrics_port":9463}'
+        config.write_bytes(original)
+        settings = dict(TEST_PAYER=payer, TEST_PAYMENT=payment, TEST_VAULT_CONFIG=str(config),
+                        ARBER_VALIDATOR_LAUNCHER=str(launcher), LAUNCH_WARNING="1", ok=False)
+        env = self.root / "node/.env"
+        saved = env.read_bytes()
+        calls = self.doctor_reply("no", **settings)
+        self.assertNotIn("arber_settlement.py repair", calls)
+        self.assertNotIn("solana-keygen new", calls)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(env.read_bytes(), saved)
+        calls = self.doctor_reply("yes", "no", **settings)
+        self.assertIn("Generate a dedicated trading key", self.output)
+        self.assertNotIn("solana-keygen new", calls)
+        calls = self.doctor_reply("yes", "yes", "yes", cleanup, "yes", "yes", "yes", **settings)
+        self.assertIn("manual restart", self.output)
+        self.assertIn("Incomplete setup", self.output)
+        self.assertNotIn("All checks passed", self.output)
+        self.assertEqual(self.output.count("Prepare local wallet"), 1)
+        self.assertEqual(calls.count("solana-keygen new"), 2)
+        self.assertIn(cleanup, env.read_text())
+        self.assertIn(payment, env.read_text())
+        self.assertIn("--vault-mev-priority-fee-keypair", launcher.read_text())
+        self.assertEqual(next(self.root.glob("vault-mev.json.before-arber-*")).read_bytes(), original)
+        self.assertTrue(json.loads(config.read_bytes())["get_account_socket"]["enabled"])
+        self.assertNotIn("synthetic secret", self.output)
+        self.assertNotIn("sudo ", calls)
+        self.assertNotIn(" up -d", calls)
+        self.assertFalse((self.root / "funded").exists())
 
     def test_doctor_checks_validator_first_and_propagates_errors(self):
         self.installed_host()
@@ -890,7 +1029,7 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         self.assertIn("7500", self.output)
         self.assertNotIn("sensitive", self.output)
         steps = re.findall(r"^  (\d+)  .+? \.\.\. +OK  ", self.output, re.M)
-        self.assertEqual(list(map(int, steps)), list(range(1, 14)))
+        self.assertEqual(list(map(int, steps)), list(range(1, 15)))
 
     def test_doctor_reports_gaps_in_loaded_index(self):
         self.installed_host()
@@ -898,7 +1037,11 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
             env.write("ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=placeholder\n")
         calls = self.cli("doctor", GAP="1", ok=False)
         self.assertIn("Only 28/29 queries covered", self.output)
+        self.assertNotIn("Optional repairs", self.output)
         self.assertNotIn("arber-probe", calls)
+        calls = self.doctor_reply("no", GAP="1", ok=False)
+        self.assertIn("Prepare local wallet and validator settings?", self.output)
+        self.assertNotIn("arber_settlement.py repair", calls)
         self.assertIn("Settlement ready", self.output)
         calls = self.cli("doctor")
         self.assertIn("All 29 image queries covered", self.output)

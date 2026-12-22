@@ -33,6 +33,10 @@ class SetupError(ValueError):
     """Only these messages are safe for the terminal."""
 
 
+class SettingsNeeded(SetupError):
+    """Doctor can offer local configuration for this finding."""
+
+
 class FundingNeeded(SetupError):
     """The simulation could not start because the trading wallet needs more SOL."""
 
@@ -290,6 +294,8 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
             ("priority-fee-keypair", "Check --vault-mev-priority-fee-keypair and restart the validator."),
         ):
             if marker in err.stderr:
+                if marker in ("compatible Vault", "arber_program_index", "VAULT_MEV_PROGRAM_ID", "priority-fee-keypair"):
+                    raise SettingsNeeded(hint)
                 raise SetupError(hint)
         raise SetupError("Image check failed. Check local RPC, payer, wallet addresses and validator coverage.")
 
@@ -527,8 +533,8 @@ def check_coverage(profile):
             isinstance(value, bool) for value in covered):
         raise SetupError("Invalid Vault index status. Check the validator version and RPC response.")
     if not all(covered):
-        raise SetupError(f"Only {sum(covered)}/{len(rules)} queries covered. Rerun ./arber init, review "
-                         "the trading payer and index settings, then restart the validator during maintenance.")
+        raise SettingsNeeded(f"Only {sum(covered)}/{len(rules)} queries covered. Rerun ./arber init, review "
+                             "the trading payer and index settings, then restart the validator during maintenance.")
     return len(rules)
 
 
@@ -617,7 +623,7 @@ def image_profile(image, payer):
     return profile
 
 
-def prepare(image, data, migrating=False, running=False, *, stage_only=False):
+def prepare(image, data, migrating=False, running=False, *, action="init"):
     original = data
     config, signer, process = launch()
     live = service_status()
@@ -627,24 +633,35 @@ def prepare(image, data, migrating=False, running=False, *, stage_only=False):
     record = keypair(payer, data, signer, live.get("priorityFeeWallet"))
     status("OK", "Payment public address " + record["payment"], "      ")
     data = setting(data, PAYMENT, record["payment"])
-    if not migrating and not stage_only and sys.stdin.isatty() and not ADDRESS.fullmatch(setting(data, CLEANUP)):
+    cleanup = setting(data, CLEANUP)
+    if (not migrating and action != "stage" and sys.stdin.isatty()
+            and (not ADDRESS.fullmatch(cleanup) or cleanup in (payer, record["payment"]))):
         address = input("      Public cleanup destination (Enter to configure later) ").strip()
         if ADDRESS.fullmatch(address) and address not in (payer, record["payment"]):
-            data = setting(data, CLEANUP, address)
+            if action != "repair" or confirm(f"Save cleanup destination {address} in node/.env?"):
+                data = setting(data, CLEANUP, address)
     if not migrating and data != original:
         save(ENV, data, original)
     target, changed = configure(profile, record, config, mode)
-    if target and not service_matches(live, record["payment"]):
+    needs_launcher = not service_matches(live, record["payment"])
+    if action == "repair" and process and not needs_launcher:
+        # A healthy Vault endpoint does not imply the full local RPC is enabled.
+        args = os.fsdecode(read_file(process / "cmdline")).rstrip("\0").split("\0")
+        needs_launcher = not config or not signer or not option(args, "--rpc-port") or "--full-rpc-api" not in args
+    if target and needs_launcher:
         edited = arber_launcher.configure(process, target, Path(record["path"]), PROGRAM, confirm)
         if not edited:
             status("WARNING", "Check the launch flags and program above before the next validator restart.", "      ")
             print("      Check --full-rpc-api on 127.0.0.1:8899. See README.md for manual setup.")
         changed |= edited
-    if stage_only:
+    if action in ("stage", "repair"):
         # Even a healthy v11 endpoint must never enter the funding path here.
         if not target:
             raise SetupError("Finish the validator config merge manually or rerun ./arber init to approve it.")
         status("OK", "Validator config prepared at " + shlex.quote(str(target)), "      ")
+        if action == "repair" and (changed or needs_launcher):
+            print("      Apply validator changes with a manual restart during maintenance.")
+            print("      Wait for catch-up and rerun ./arber init.")
         return data
     if not ADDRESS.fullmatch(setting(data, CLEANUP)) or setting(data, CLEANUP) in (payer, record["payment"]):
         raise SetupError(f"Set {CLEANUP} to a distinct public address in node/.env and retry.")
@@ -679,7 +696,9 @@ def preflight(image, data):
     payer = public_key(PAYER)
     record = json.loads(read_file(RECORD)) if RECORD.is_file() else {}
     if record.get("payer") != payer or record.get("payment") != setting(data, PAYMENT):
-        raise SetupError("Run ./arber init to reconcile the trading and payment addresses.")
+        if not record or not setting(data, PAYMENT):
+            raise SettingsNeeded("Run ./arber init to reconcile the trading and payment addresses.")
+        raise SetupError("Check the saved trading and payment addresses before retrying.")
     if record.get("state") != "ready":
         raise SetupError("Incomplete setup. Check trading wallet history and rerun ./arber init.")
     check_path(Path(record["path"]), data)
@@ -695,28 +714,28 @@ def preflight(image, data):
 def main(action, image):
     try:
         if schema(image) == 1:
-            if action in ("stage", "coverage"):
+            if action in ("stage", "repair", "coverage"):
                 raise SetupError("This image cannot prepare Vault v11 settings. Follow the upgrade guide.")
             return 0
         data = ENV.read_bytes()
         if action == "coverage":
             count = check_coverage(image_profile(image, public_key(PAYER)))
             print(f"All {count} image queries covered by the running validator")
-        elif action in ("init", "stage"):
+        elif action in ("init", "stage", "repair"):
             if any(item["state"] not in ("created", "exited") for item in containers(PROJECT)):
                 raise SetupError("Arber is active. Stop it before changing settlement settings.")
-            prepare(image, data, stage_only=action == "stage")
+            prepare(image, data, action=action)
         else:
             preflight(image, data)
         return 0
     except FAILURES as exc:
         message = (str(exc) if isinstance(exc, SetupError) else
                    "Check Docker, solana-keygen, local RPC and setup file permissions. Rerun ./arber init.")
-        if action in ("init", "stage"):
+        if action in ("init", "stage", "repair"):
             status("WARNING", message, "      ")
         else:
             print(message)
-        return 1
+        return 3 if isinstance(exc, SettingsNeeded) else 1
 
 
 if __name__ == "__main__":

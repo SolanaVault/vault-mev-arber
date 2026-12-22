@@ -105,6 +105,33 @@ class SettlementTests(unittest.TestCase):
             with self.assertRaisesRegex(setup.SetupError, "Restore"):
                 setup.prepare("image", setup.ENV.read_bytes())
 
+    def test_doctor_can_offer_missing_rpc_flags_without_provisioning_on_a_live_validator(self):
+        process = Path("validator")
+        process.mkdir()
+        (process / "cmdline").write_bytes(b"agave-validator\0--rpc-port\08899\0")
+        config = Path("vault-mev.json").absolute()
+        payment = Path(self.record["path"])
+        with patch.object(setup, "schema", return_value=2), \
+                patch.object(setup, "containers", return_value=[]) as containers, \
+                patch.object(setup, "launch", return_value=(config, payment, process)), \
+                patch.object(setup, "service_status", return_value=dict(LIVE, indexConfig="arber_program_index")), \
+                patch.object(setup, "trading_payer", return_value=PAYER), \
+                patch.object(setup, "keypair", return_value=self.record), \
+                patch.object(setup, "invoke", return_value=PROFILE) as image, \
+                patch.object(setup.arber_launcher, "configure", return_value=True) as launcher, \
+                patch.object(setup, "wait_for_service") as wait, \
+                patch.object(setup, "funding_guide") as funding, patch.object(setup, "provision") as provision:
+            self.assertEqual(setup.main("repair", "id"), 0)
+            launcher.assert_called_once_with(process, config, payment, setup.PROGRAM, setup.confirm)
+            image.assert_called_once_with("id", PAYER, "profile")
+            wait.assert_not_called()
+            funding.assert_not_called()
+            provision.assert_not_called()
+            containers.return_value = [{"state": "running"}]
+            self.assertEqual(setup.main("repair", "id"), 1)
+            self.assertEqual(launcher.call_count, 1)
+            self.assertIn("Arber is active", self.output.getvalue())
+
     def test_never_generate_over_existing_or_loaded_key(self):
         for configured, loaded, path in [(BASE, PAY, None), (BASE, None, Path.cwd() / "missing"),
                                           (setup.setting(BASE, setup.PAYMENT, PAY), None, None)]:
@@ -290,7 +317,9 @@ class SettlementTests(unittest.TestCase):
             image.assert_called_once_with("id", PAYER, "profile")
             rpc.assert_called_once_with("getVaultMevProgramAccountsStatus",
                                         [[dict(program=CLEANUP, partition_pubkey_offset=None)]])
-            for bad in ([False], [True, True], [], [1], None):
+            rpc.return_value = {"covered": [False]}
+            self.assertEqual(setup.main("coverage", "id"), 3)
+            for bad in ([True, True], [], [1], None):
                 rpc.return_value = {"covered": bad}
                 self.assertEqual(setup.main("coverage", "id"), 1)
             self.assertIn("Only 0/1 queries covered", self.output.getvalue())

@@ -185,7 +185,9 @@ def save(node, original, updated, snapshot):
         return Path(backup.name).name
 
 
-def configure(yes):
+def configure(yes, *, doctor=False):
+    # Doctor only needs to repeat its checks when the plan was saved.
+    unchanged = 2 if doctor else 0
     snapshot = inspect_host()
     plan, _ = snapshot
     env = NODE / ".env"
@@ -198,7 +200,7 @@ def configure(yes):
     if found == plan:
         substep("Checking saved CPU settings")
         status("OK", "Plan already applied")
-        return 0
+        return unchanged
     if (NODE / "client-config.example.json").exists():
         raise ValueError("File-based release. Review any extra worker pins with ./arber cpus and set CPU masks manually.")
     if found:
@@ -216,7 +218,7 @@ def configure(yes):
             answer = ""
         if answer not in ("y", "yes"):
             print("      CPU settings unchanged. Run ./arber cpus to review placement or rerun ./arber init.")
-            return 0
+            return unchanged
     substep("Testing Docker cpuset and taskset")
     backup = save(NODE, original, updated, snapshot)
     status("OK", "Saved node/.env")
@@ -227,7 +229,7 @@ def configure(yes):
 
 if __name__ == "__main__":
     try:
-        sys.exit(configure("--yes" in sys.argv[1:]))
+        sys.exit(configure("--yes" in sys.argv[1:], doctor="--doctor" in sys.argv[1:]))
     except UnicodeError:
         status("ERROR", "Check that node/.env contains UTF-8 text and rerun ./arber init.")
         sys.exit(1)

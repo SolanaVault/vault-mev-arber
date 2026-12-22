@@ -86,6 +86,16 @@ class CpuTests(unittest.TestCase):
             else:
                 self.assertEqual(len(lines), 1)
 
+    def test_doctor_distinguishes_missing_topology_from_fixable_overlap(self):
+        data = {0, 1}, {0: {0}, 1: {1}}, {}, []
+        config = json.dumps({"services": {"arber": {"cpuset": "1"}}})
+        for validator, expected in (({0}, 4), ({1}, 3)):
+            with patch("sys.platform", "linux"), patch("sys.argv", ["arber_cpu.py", "doctor", "--configured"]), \
+                    patch("sys.stdin", io.StringIO(config)), patch.object(cpu, "topology", return_value=data), \
+                    patch.object(cpu, "validator_cpus", return_value=validator), patch.object(Path, "is_file", return_value=False), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(cpu.main(), expected)
+
     def test_worker_mask_limit_and_liquidation_pins(self):
         with self.assertRaisesRegex(ValueError, "0-1023"):
             self.check(ARBER_QUOTE_CPUS="1024")

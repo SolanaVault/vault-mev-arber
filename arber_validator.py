@@ -64,14 +64,8 @@ def config_issues(filename):
         yield f"Set get_account_socket.socket_path to {IPC}/accounts.sock in the Vault MEV config."
 
 
-def launch_issues(process, uid, local_rpc):
+def launch_issues(process, local_rpc):
     # Never echo the full command, environment, config contents or parser exceptions.
-    match = re.search(r"^Uid:\s+\d+\s+(\d+)", read(process / "status"), re.M)
-    if not match:
-        yield "Cannot check the validator UID. Run ./arber doctor as the validator user."
-    elif int(match[1]) != uid:
-        yield (f"Validator UID {match[1]} differs from your UID {uid}. Run Arber as the validator "
-               "user and check ARBER_UID in node/.env. Keep socket directories private.")
     try:
         args = os.fsdecode(read_file(process / "cmdline")).rstrip("\0").split("\0")
     except OSError:
@@ -102,7 +96,15 @@ def inspect_process(proc, pid, uid, local_rpc, notice=warn):
     else:
         process = processes[0]
         print(f"Validator PID {process.name}")
-        issues = list(launch_issues(process, uid, local_rpc))
+        match = re.search(r"^Uid:\s+\d+\s+(\d+)", read(process / "status"), re.M)
+        verified = bool(match and int(match[1]) == uid)
+        issues = []
+        if not match:
+            issues.append("Cannot check the validator UID. Run ./arber doctor as the validator user.")
+        elif not verified:
+            issues.append(f"Validator UID {match[1]} differs from your UID {uid}. Run Arber as the validator "
+                          "user and check ARBER_UID in node/.env. Keep socket directories private.")
+        issues.extend(launch_issues(process, local_rpc))
         for issue in issues:
             notice(issue)
         if issues:
@@ -111,6 +113,8 @@ def inspect_process(proc, pid, uid, local_rpc, notice=warn):
             if unit:
                 notice(f"Review the launcher for {unit[1]}. For a system override use sudo systemctl edit {unit[1]}.")
             notice("Apply validator changes during a planned restart, then wait for catch-up.")
+        return verified
+    return False
 
 
 def ipc_listeners(table):
@@ -218,11 +222,11 @@ def uses_local_rpc():
 
 
 def main(check):
-    """Run one numbered doctor check. Exit 3 means advisory, 1 means failure."""
+    """Exit 4 is advisory but also disables repairs on an unverified host."""
     warnings, errors = [], []
     if check == "launch":
-        inspect_process(Path("/proc"), os.environ.get("ARBER_VALIDATOR_PID"), os.geteuid(),
-                        uses_local_rpc(), notice=warnings.append)
+        verified = inspect_process(Path("/proc"), os.environ.get("ARBER_VALIDATOR_PID"), os.geteuid(),
+                                   uses_local_rpc(), notice=warnings.append)
     elif check == "ipc":
         errors.extend(ipc_errors(notice=warnings.append))
     elif check in ("rpc", "websocket"):
@@ -234,6 +238,8 @@ def main(check):
         raise ValueError("Run ./arber doctor to check the validator.")
     for message in errors + warnings:
         print(message)
+    if check == "launch" and not verified:
+        return 4
     return 1 if errors else 3 if warnings else 0
 
 

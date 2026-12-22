@@ -42,6 +42,17 @@ class ValidatorTests(unittest.TestCase):
         self.assertNotIn("sensitive", value)
         return value
 
+    def test_doctor_only_offers_repairs_for_a_verified_validator_user(self):
+        with patch.object(doctor, "validator_processes", return_value=[self.process]), \
+                patch("os.geteuid", return_value=123), redirect_stdout(io.StringIO()):
+            self.assertEqual(doctor.main("launch"), 0)
+            self.put("cmdline", "agave-validator\0")
+            self.assertEqual(doctor.main("launch"), 3)
+            self.put("status", "Uid:\t123\t456\t456\t456\n")
+            self.assertEqual(doctor.main("launch"), 4)
+            (self.process / "status").unlink()
+            self.assertEqual(doctor.main("launch"), 4)
+
     def test_running_validator(self):
         report = self.report()
         self.assertIn("PID 456", report)

@@ -221,13 +221,17 @@ def main():
                 liquidation = json.loads(Path("node/client-config.json").read_text()).get("liquidation", {})
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             raise ValueError("Cannot read the Compose service or CPU settings.") from None
+        host_warnings = len(warnings)
         required = placement(service, liquidation, online, siblings, cache, validator, notice=notice, summary=summary)
         if sys.argv[1] == "check" or doctor:
             # First line is always just the taskset mask, even when it is empty.
             print(required)
         if doctor:
             print(*summary, *warnings, sep="\n")
-            return 3 if warnings else 0
+            # A new CPU plan cannot fix missing host topology or /proc access.
+            if len(warnings) > host_warnings:
+                return 3
+            return 4 if warnings else 0
     return 0
 
 

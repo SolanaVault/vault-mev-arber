@@ -7,6 +7,7 @@ command_name=${1:-}
 step_number=0
 warnings=0
 errors=0
+repairing=false
 status() {
     local label=$1 color
     shift
@@ -26,6 +27,11 @@ step_line() {
     printf '  %02d  %-44s ' "$step_number" "$* ..."
 }
 step() {
+    # Optional repairs are separate from the numbered diagnostic results.
+    if [[ $repairing == true ]]; then
+        printf '      %-44s ' "$* ..."
+        return
+    fi
     step_number=$((step_number + 1))
     step_line "$@"
 }
@@ -252,10 +258,12 @@ ipc_dirs_ready() {
 setup_ipc() {
     local rule=/etc/tmpfiles.d/arber-ipc.conf ready=false ipc_conflict boot_group approved
     local elevate=(sudo)
-    step "Checking validator socket directories"
-    if [[ $(uname -s) != Linux ]] || ! command -v systemd-tmpfiles >/dev/null; then
-        warning "systemd-tmpfiles unavailable" "Rerun ./arber init on the Linux host or follow the manual setup in README.md."
-        return
+    if [[ ${1:-} != check ]]; then
+        step "Checking validator socket directories"
+        if [[ $(uname -s) != Linux ]] || ! command -v systemd-tmpfiles >/dev/null; then
+            warning "systemd-tmpfiles unavailable" "Rerun ./arber init on the Linux host or follow the manual setup in README.md."
+            return
+        fi
     fi
     # Never install arbitrary tmpfiles directives from an image or an editable file.
     if [[ ! -f node/arber-ipc.conf || -L node/arber-ipc.conf ]] ||
@@ -264,7 +272,7 @@ setup_ipc() {
         fail "IPC settings differ from UID $uid and GID $gid. Check node/.env and node/arber-ipc.conf as the validator user."
     fi
     if ipc_dirs_ready; then ready=true; fi
-    boot_group=$(ipc_boot_group "$rule")
+    boot_group=$(ipc_boot_group "$rule") || exit 1
     if [[ $ready == true && $boot_group == "$gid" ]]; then
         ok "Ready at boot"
         return
@@ -275,6 +283,15 @@ setup_ipc() {
         if [[ -n $ipc_conflict ]]; then ipc_conflict+=$'\n      '; fi
         ipc_conflict+="$rule uses GID $boot_group, expected $gid."
     fi
+    # Doctor can inspect the same paths and rules without ever reaching sudo.
+    if [[ ${1:-} == check ]]; then
+        if [[ $ready != true ]]; then
+            error "${ipc_conflict:-Missing or unwritable IPC directories.}" "Run ./arber init as the validator user to repair them."
+            return 2
+        fi
+        warning "${ipc_conflict:-Missing boot rule at $rule.}" "Run ./arber init to keep the directories available after reboot."
+        return 3
+    fi
     if [[ -n $ipc_conflict ]]; then
         [[ -t 0 ]] || fail "$ipc_conflict IPC unchanged. Run ./arber init interactively as the validator user to approve repair."
         warning "$ipc_conflict" "Repair leaves sockets and other directory contents untouched."
@@ -283,6 +300,7 @@ setup_ipc() {
         fi
         # --yes may create missing directories, never take ownership of existing ones.
         if ! assume_yes=false confirm "Use sudo to correct IPC directory ownership and permissions now?"; then
+            if [[ $command_name == doctor ]]; then return 3; fi
             if paired_install && assume_yes=false confirm "Prepare validator configuration only, without CPU setup, funding or restart?"; then
                 settlement_action=stage
                 return
@@ -293,6 +311,7 @@ setup_ipc() {
     else
         warning "Setup required" "Use sudo to configure $rule and create /run/arber-ipc for UID $uid."
         if ! confirm "Set up the IPC directories now?"; then
+            if [[ $command_name == doctor ]]; then return 3; fi
             printf '      IPC unchanged. Rerun ./arber init in a terminal or use the manual setup in README.md.\n'
             return
         fi
@@ -419,6 +438,7 @@ setup_cpus() {
         result=$?
     fi
     if [[ $result != 2 ]]; then exit "$result"; fi
+    if [[ $command_name == doctor ]]; then return 2; fi
 }
 
 payer_readable() {
@@ -630,15 +650,34 @@ details() {
     while IFS= read -r line; do printf '      %s\n' "$line"; done <<< "$1"
 }
 
-# Each helper checks one dependency. Exit 3 is advisory and never blocks the probe.
+# Run init's IPC inspection in a subshell. A refused path or rule must not
+# end the remaining diagnostics or be offered for automatic repair.
+doctor_ipc() {
+    local result=0
+    step "Checking validator socket directories"
+    (setup_ipc check) || result=$?
+    case "$result" in
+        0) return ;;
+        3) warnings=$((warnings + 1)) ;;
+        *) errors=$((errors + 1)) ;;
+    esac
+    if [[ $result == 2 || $result == 3 ]] && command -v systemd-tmpfiles >/dev/null && command -v sudo >/dev/null; then
+        fix_ipc=true
+    fi
+}
+
+# Exit 3 is advisory. Exit 4 means the validator user could not be verified.
 validator_check() {
     local result=0 message
     step "$2"
     message=$(python3 -B arber_validator.py "$1" 2>&1) || result=$?
     case "$result" in
         0) ok "$3" ;;
-        3) warning "Could not confirm all settings" ;;
-        *) error "$4" ;;
+        3) warning "Could not confirm all settings"
+           if [[ $1 == launch ]]; then fix_vault=true; fi ;;
+        4) warning "Check the validator process and user"; allow_repairs=false ;;
+        *) error "$4"
+           if [[ $1 == launch ]]; then allow_repairs=false; fi ;;
     esac
     details "$message"
 }
@@ -649,7 +688,8 @@ doctor_cpus() {
     # Keep Compose diagnostics out of the CPU mask and never display its JSON.
     report=$("${compose[@]}" config --format json 2>/dev/null |
         python3 -B arber_cpu.py doctor --configured 2>&1) || result=$?
-    if [[ $result != 0 && $result != 3 ]]; then
+    if [[ $result != 0 && $result != 4 ]]; then fix_cpu=true; fi
+    if [[ $result != 0 && $result != 3 && $result != 4 ]]; then
         error "Invalid CPU settings" "Review node/.env with ./arber cpus and rerun ./arber init."
         details "$report"
         return
@@ -660,7 +700,7 @@ doctor_cpus() {
         return
     fi
     mask=${requested:+CPUs }${requested:-Docker defaults}
-    if [[ $result == 3 ]]; then warning "$mask"; else ok "$mask"; fi
+    if [[ $result == 0 ]]; then ok "$mask"; else warning "$mask"; fi
     if [[ $report == *$'\n'* ]]; then details "${report#*$'\n'}"; fi
     if [[ $result == 3 ]]; then
         printf '      Run ./arber cpus for details or ./arber init to review a proposed split.\n'
@@ -675,12 +715,17 @@ doctor_install() {
         return
     fi
     ok "Found node/.env and node/compose.yaml"
+    doctor_ipc
 
     step "Checking payer file access"
     if payer_readable; then
         ok "Readable by this user"
     else
         error "Missing or unreadable" "Install the dedicated bot payer at node/keys/payer.json with mode 0600."
+        if [[ ! -e node/keys/payer.json && ! -e node/.settlement.json ]] &&
+           ! grep -q '^ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=.' node/.env; then
+            fix_vault=true
+        fi
     fi
 
     step "Checking Docker Engine and Compose"
@@ -703,6 +748,7 @@ doctor_install() {
         return
     fi
     if [[ -f node/.image-id ]]; then
+        checked_image=$(<node/.image-id)
         ok "Matches the installed image ID"
     else
         warning "No saved image ID" "Verify the image or reinstall the intended release in a fresh checkout."
@@ -717,20 +763,29 @@ doctor_install() {
     elif [[ -f node/client-config.example.json ]]; then
         error "Configuration rejected" "Review node/client-config.json and run ./arber check for details."
     else
+        if ! grep -Eq '^ARBER_ATA_CLEANER_DESTINATION_WALLET=[1-9A-HJ-NP-Za-km-z]{32,44}$' node/.env; then
+            fix_vault=true
+        fi
         error "Configuration rejected" "Check ARBER_ATA_CLEANER_DESTINATION_WALLET and ARBER_MAX_POOLS in node/.env. Run ./arber init for the payment wallet and ./arber check for details."
     fi
     if paired_install; then
         step "Checking live Vault index coverage"
-        if output=$(python3 -B arber_settlement.py coverage "$(<node/.image-id)" 2>/dev/null); then
+        if [[ -z $checked_image ]]; then
+            error "Cannot verify Vault settings" "Restore node/.image-id from this installation before retrying."
+            return
+        fi
+        if output=$(python3 -B arber_settlement.py coverage "$checked_image" 2>/dev/null); then
             ok "$output"
         else
+            if [[ $? == 3 ]]; then fix_vault=true; fi
             error "Not ready" "${output:-Check the local RPC and rerun ./arber init.}"
         fi
         step "Checking Vault settlement"
-        if output=$(python3 -B arber_settlement.py preflight "$(<node/.image-id)" 2>/dev/null); then
+        if output=$(python3 -B arber_settlement.py preflight "$checked_image" 2>/dev/null); then
             ok "Ready"
             printf '%s\n' "$output"
         else
+            if [[ $? == 3 ]]; then fix_vault=true; fi
             error "Not ready" "${output:-Update the operator checkout and rerun ./arber init.}"
         fi
     fi
@@ -740,8 +795,55 @@ check_totals() {
     printf '\nChecks passed %d    Warnings %d    Errors %d\n' "$((step_number - errors - warnings))" "$warnings" "$errors"
 }
 
+doctor_repairs() {
+    local repairing=true assume_yes=false recheck=false result=0 file
+    if [[ -z $checked_image || -e node/client-config.example.json ]]; then
+        fix_cpu=false
+        fix_vault=false
+    elif ! paired_install; then
+        fix_vault=false
+    fi
+    if [[ $fix_ipc == false && $fix_cpu == false && $fix_vault == false ]]; then return; fi
+    for file in node node/.env node/compose.yaml node/.image-id; do
+        if [[ -L $file ]]; then
+            printf '      Review the symlink at %s before attempting repairs.\n' "$file"
+            return
+        fi
+    done
+    lock_installation
+    printf '\nOptional repairs    No services will restart and no SOL will be sent.\n\n'
+    if [[ $fix_ipc == true ]]; then
+        (setup_ipc) || result=$?
+        if [[ $result == 3 ]]; then
+            printf '      IPC unchanged.\n'
+        else
+            recheck=true
+        fi
+    fi
+    if [[ $fix_cpu == true ]]; then
+        # The CPU helper displays the plan and asks before saving it.
+        if (setup_cpus --doctor); then recheck=true; fi
+    fi
+    if [[ $fix_vault == true ]]; then
+        printf '      Key creation and validator edits require separate approval.\n'
+        if confirm "Prepare local wallet and validator settings?"; then
+            verify_image 2>/dev/null && [[ $(<node/.image-id) == "$checked_image" ]] ||
+                fail "The installed image changed. Rerun ./arber doctor."
+            python3 -B arber_settlement.py repair "$checked_image" || :
+            recheck=true
+        fi
+    fi
+    if [[ $recheck == true ]]; then
+        printf '\nRechecking after repairs\n'
+        exec ./arber doctor --check-only
+    fi
+}
+
 doctor() {
-    local requested="" output
+    local requested="" output checked_image="" allow_repairs=false
+    local fix_ipc=false fix_cpu=false fix_vault=false
+    [[ $# == 0 || ( $# == 1 && $1 == --check-only ) ]] || fail "Usage: ./arber doctor [--check-only]"
+    if [[ $# == 0 && -t 0 && -t 1 ]]; then allow_repairs=true; fi
     step "Checking validator host"
     if [[ $(uname -sm) != 'Linux x86_64' ]]; then
         error "Unsupported host" "Run ./arber doctor on the Linux AMD64 validator host."
@@ -767,6 +869,7 @@ doctor() {
         fi
     fi
     check_totals
+    if [[ $allow_repairs == true ]]; then doctor_repairs; fi
     if (( errors )); then
         status ERROR "Fix the errors above and rerun ./arber doctor before starting."
         return 1
@@ -845,10 +948,10 @@ case "${1:-}" in
     upgrade) shift; upgrade_image "$@" ;;
     cpus) cpu_placement show ;;
     check) check_config ;;
-    doctor) doctor ;;
+    doctor) shift; doctor "$@" ;;
     start) [[ $# == 1 ]] || fail "Usage: ./arber start"; lock_installation; preflight; "${compose[@]}" up -d --pull never ;;
     stop) lock_installation; "${compose[@]}" stop ;;
     status) runtime_status ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;
-    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | upgrade | cpus | check | doctor | start | stop | status | logs"; exit 2 ;;
+    *) echo "Usage: ./arber init [--skip-ipc] [--skip-cpu] [--yes] [[--registry] [vX.Y.Z] | --local arber:X.Y.Z] | upgrade | cpus | check | doctor [--check-only] | start | stop | status | logs"; exit 2 ;;
 esac
