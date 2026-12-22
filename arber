@@ -198,11 +198,30 @@ load_archive() {
 }
 
 ipc_rules() {
+    local group=${1:-$gid}
     cat <<EOF
 d /run/arber-ipc 0755 root root -
-d /run/arber-ipc/validator 0700 $uid $gid -
-d /run/arber-ipc/bot 0700 $uid $gid -
+d /run/arber-ipc/validator 0700 $uid $group -
+d /run/arber-ipc/bot 0700 $uid $group -
 EOF
+}
+
+ipc_boot_group() {
+    local path=$1 group
+    if [[ ! -e $path && ! -L $path ]]; then
+        echo missing
+        return
+    fi
+    # Only recognize our exact three directory rules for this UID. A previous
+    # primary group can be updated with consent. Leave custom rules alone.
+    if [[ -f $path && ! -L $path && $(stat -c '%u:%g:%a' "$path") == 0:0:644 ]]; then
+        group=$(awk 'NR == 2 {print $5; exit}' "$path")
+        if [[ $group =~ ^[0-9]+$ ]] && ipc_rules "$group" | cmp -s - "$path"; then
+            echo "$group"
+            return
+        fi
+    fi
+    fail "Refusing to overwrite $path. Ask the administrator to compare it with node/arber-ipc.conf."
 }
 
 ipc_dirs_ready() {
@@ -219,16 +238,19 @@ ipc_dirs_ready() {
             fail "Expected a real directory at $dir. Inspect the path before retrying. IPC unchanged."
         actual=$(stat -c '%u:%g:%a' "$dir") ||
             fail "Cannot inspect $dir. Check access as the validator user."
-        if [[ $actual != "$expected" && -z $ipc_conflict ]]; then
-            # Keep checking the other paths for symlinks or non-directories.
-            ipc_conflict="$dir has UID:GID:mode $actual, expected $expected."
+        if [[ $dir == /run/arber-ipc && ! -x $dir ]]; then
+            fail "Cannot inspect the directories under $dir. Check access as the validator user."
+        fi
+        if [[ $actual != "$expected" ]]; then
+            if [[ -n $ipc_conflict ]]; then ipc_conflict+=$'\n      '; fi
+            ipc_conflict+="$dir has UID:GID:mode $actual, expected $expected."
         fi
     done
     [[ -z $ipc_conflict && $missing == false && -w /run/arber-ipc/bot ]]
 }
 
 setup_ipc() {
-    local rule=/etc/tmpfiles.d/arber-ipc.conf ready=false ipc_conflict
+    local rule=/etc/tmpfiles.d/arber-ipc.conf ready=false ipc_conflict boot_group approved
     local elevate=(sudo)
     step "Checking validator socket directories"
     if [[ $(uname -s) != Linux ]] || ! command -v systemd-tmpfiles >/dev/null; then
@@ -241,45 +263,55 @@ setup_ipc() {
         [[ $(sed -n 's/^ARBER_UID=//p' node/.env) != "$uid" || $(sed -n 's/^ARBER_GID=//p' node/.env) != "$gid" ]]; then
         fail "IPC settings differ from UID $uid and GID $gid. Check node/.env and node/arber-ipc.conf as the validator user."
     fi
-    if ipc_dirs_ready; then
-        ready=true
-    elif [[ -n $ipc_conflict ]]; then
-        # The old validator may still own live sockets. Never repair in place.
-        if ! paired_install; then
-            fail "$ipc_conflict IPC unchanged. For v0.3.12, follow the ./arber upgrade migration guide in README.md."
-        fi
-        [[ -t 0 ]] || fail "$ipc_conflict IPC unchanged. Run ./arber init interactively as the validator user to prepare the config."
-        warning "$ipc_conflict" "IPC unchanged. You can prepare the new validator settings before maintenance."
-        if assume_yes=false confirm "Prepare validator configuration only, without CPU setup, funding or restart?"; then
-            settlement_action=stage
-            return
-        fi
-        fail "Setup paused. Review the IPC directories during maintenance, then rerun ./arber init."
-    fi
-    if [[ -e $rule || -L $rule ]]; then
-        if [[ ! -f $rule || -L $rule || $(stat -c '%u:%g:%a' "$rule") != 0:0:644 ]] ||
-            ! ipc_rules | cmp -s - "$rule"; then
-            fail "Refusing to overwrite $rule. Ask the administrator to compare it with node/arber-ipc.conf."
-        fi
-        if [[ $ready == true ]]; then
-            ok "Ready at boot"
-            return
-        fi
-    fi
-    warning "Setup required" "Use sudo to configure $rule and create /run/arber-ipc for UID $uid."
-    if ! confirm "Set up the IPC directories now?"; then
-        printf '      IPC unchanged. Rerun ./arber init in a terminal or use the manual setup in README.md.\n'
+    if ipc_dirs_ready; then ready=true; fi
+    boot_group=$(ipc_boot_group "$rule")
+    if [[ $ready == true && $boot_group == "$gid" ]]; then
+        ok "Ready at boot"
         return
     fi
-    step "Configuring validator socket directories"
+
+    approved=$ipc_conflict
+    if [[ $boot_group != missing && $boot_group != "$gid" ]]; then
+        if [[ -n $ipc_conflict ]]; then ipc_conflict+=$'\n      '; fi
+        ipc_conflict+="$rule uses GID $boot_group, expected $gid."
+    fi
+    if [[ -n $ipc_conflict ]]; then
+        [[ -t 0 ]] || fail "$ipc_conflict IPC unchanged. Run ./arber init interactively as the validator user to approve repair."
+        warning "$ipc_conflict" "Repair leaves sockets and other directory contents untouched."
+        if [[ $boot_group != "$gid" ]]; then
+            printf '      This also installs the matching boot rule at %s.\n' "$rule"
+        fi
+        # --yes may create missing directories, never take ownership of existing ones.
+        if ! assume_yes=false confirm "Use sudo to correct IPC directory ownership and permissions now?"; then
+            if paired_install && assume_yes=false confirm "Prepare validator configuration only, without CPU setup, funding or restart?"; then
+                settlement_action=stage
+                return
+            fi
+            fail "IPC unchanged. Review the directories during maintenance, then rerun ./arber init."
+        fi
+        step "Correcting validator socket directories"
+    else
+        warning "Setup required" "Use sudo to configure $rule and create /run/arber-ipc for UID $uid."
+        if ! confirm "Set up the IPC directories now?"; then
+            printf '      IPC unchanged. Rerun ./arber init in a terminal or use the manual setup in README.md.\n'
+            return
+        fi
+        step "Configuring validator socket directories"
+    fi
     command -v sudo >/dev/null || fail "Ask the administrator to install node/arber-ipc.conf as described in README.md."
     if [[ ! -t 0 ]]; then elevate+=(-n); fi
-    if [[ ! -e $rule ]]; then
+    # Recheck after the prompt so consent cannot cover a new mismatch.
+    ipc_dirs_ready || :
+    [[ $ipc_conflict == "$approved" && $(ipc_boot_group "$rule") == "$boot_group" ]] ||
+        fail "IPC settings changed during setup. Rerun ./arber init to review them."
+    if [[ $boot_group != "$gid" ]]; then
         ipc_rules | "${elevate[@]}" install -D -T -o root -g root -m 0644 /dev/stdin "$rule" ||
             fail "IPC rule installation failed. Retry ./arber init or follow the manual steps in README.md."
     fi
+    [[ $(ipc_boot_group "$rule") == "$gid" ]] || fail "Check $rule before retrying ./arber init."
+    # Non-recursive d rules apply to the directories, never their contents.
     "${elevate[@]}" systemd-tmpfiles --create "$rule" ||
-        fail "IPC directory creation failed. Retry ./arber init or follow the manual steps in README.md."
+        fail "Cannot configure IPC directories. Check sudo access and $rule, then rerun ./arber init."
     ipc_dirs_ready || fail "${ipc_conflict:-IPC directories are unavailable.} Check $rule and the validator UID."
     ok "Ready now and at boot"
 }

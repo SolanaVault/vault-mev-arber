@@ -407,12 +407,13 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         calls = self.cli("init", "--yes", ok=False, **settings)
         self.assertIn("UID:GID:mode 1000:1000:755, expected 1000:1000:700", self.output)
         self.assertNotIn("sudo ", calls)
-        run("no", ok=False)
+        run("no", "no", ok=False)
+        self.assertIn("correct IPC directory ownership and permissions", self.output)
         self.assertIn("Prepare validator configuration only", self.output)
         self.assertEqual(config.read_bytes(), original)
         self.assertFalse((self.root / "node/.settlement.json").exists())
 
-        calls = run("yes", "yes", "yes", "yes", "yes")
+        calls = run("no", "yes", "yes", "yes", "yes", "yes")
         self.assertIn("Validator config prepared", self.output)
         self.assertIn("Preparing validator configuration only", self.output)
         self.assertIn("Live sockets unchanged. No SOL sent or services restarted", self.output)
@@ -439,7 +440,7 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         (self.root / "restarted").touch()
         (self.root / "deposited").touch()
         settings["OWNER"] = "0:0:700"
-        run("yes")
+        run("no", "yes")
         self.assertIn("UID:GID:mode 0:0:700, expected 1000:1000:700", self.output)
         self.assertNotIn("Simulation passed", self.output)
         self.assertFalse((self.root / "funded").exists())
@@ -582,7 +583,9 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
             case "${!#}" in
                 */arber-ipc.conf) echo 0:0:644 ;;
                 */arber-ipc) echo 0:0:755 ;;
-                */bot|*/validator) echo "${OWNER:-1000:1000:700}" ;;
+                */bot|*/validator)
+                    if [[ -f ipc-fixed ]]; then echo 1000:1000:700
+                    else echo "${OWNER:-1000:1000:700}"; fi ;;
                 *) exit 99 ;;
             esac
         """)
@@ -594,10 +597,93 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
                 "install -D -T -o root -g root -m 0644 /dev/stdin $rule") cat > "$rule" ;;
                 "systemd-tmpfiles --create $rule")
                     test -f "$rule"
-                    mkdir -p run/arber-ipc/{validator,bot} ;;
+                    mkdir -p run/arber-ipc/{validator,bot}
+                    if [[ -n ${OWNER:-} && -z ${NO_FIX:-} ]]; then touch ipc-fixed; fi ;;
                 *) exit 97 ;;
             esac
         """)
+
+    def ipc_reply(self, *answers, ok=True, **settings):
+        master, slave = os.openpty()
+        try:
+            os.write(master, ("\n".join(answers) + "\n").encode())
+            return self.cli("init", "--skip-cpu", "--yes", stdin=slave, ok=ok, **settings)
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_ipc_repair_needs_explicit_consent_and_preserves_live_files(self):
+        self.linux_host()
+        self.cli("init", "--skip-ipc", "--skip-cpu")
+        live = self.root / "run/arber-ipc/validator"
+        live.mkdir(parents=True)
+        control = live / "control"
+        control.write_text("active")
+        before = (live.stat().st_ino, control.stat().st_ino, control.stat().st_mode)
+        group = "1000:988:700"
+
+        self.assertNotIn("sudo ", self.cli("init", "--yes", OWNER=group, ok=False))
+        self.assertNotIn("sudo ", self.ipc_reply("", OWNER=group, ok=False))
+        self.assertFalse(self.rule.exists())
+        calls = self.ipc_reply("y", OWNER=group)
+        self.assertIn("1000:988:700, expected 1000:1000:700", self.output)
+        self.assertIn("correct IPC directory ownership and permissions now? [y/N]", self.output)
+        self.assertIn("Correcting validator socket directories", self.output)
+        self.assertIn("Ready now and at boot", self.output)
+        self.assertIn("Setup finished", self.output)
+        self.assertEqual(self.rule.read_bytes(), (self.root / "node/arber-ipc.conf").read_bytes())
+        self.assertEqual(calls.count("sudo "), 2)
+        self.assertIn("sudo systemd-tmpfiles --create ./etc/tmpfiles.d/arber-ipc.conf", calls)
+        self.assertEqual((live.stat().st_ino, control.stat().st_ino, control.stat().st_mode), before)
+        self.assertEqual(control.read_text(), "active")
+        self.assertEqual(self.cli("init", "--skip-cpu").count("sudo "), 2)
+        self.assertIn("Ready at boot", self.output)
+
+    def test_ipc_repair_continues_paired_setup_without_approving_wallet_changes(self):
+        self.linux_host()
+        self.paired_fixture()
+        (self.root / "run/arber-ipc/validator").mkdir(parents=True)
+        calls = self.ipc_reply("yes", "no", OWNER="1000:988:700")
+        self.assertIn("Ready now and at boot", self.output)
+        self.assertIn("Preparing Vault priority fee settlement", self.output)
+        self.assertNotIn("Prepare validator configuration only", self.output)
+        self.assertIn("Generate a dedicated trading key", self.output)
+        self.assertNotIn("solana-keygen new", calls)
+        self.assertNotIn(" up -d", calls)
+        self.assertFalse((self.root / "funded").exists())
+
+    def test_ipc_repair_updates_only_an_exact_previous_group_rule(self):
+        self.linux_host()
+        self.cli("init", "--skip-ipc", "--skip-cpu")
+        current = (self.root / "node/arber-ipc.conf").read_text()
+        previous = current.replace("1000 1000", "1000 988")
+        for conflict in (previous + "# custom\n", previous.replace("1000 988", "1001 988")):
+            self.rule.write_text(conflict)
+            self.assertNotIn("sudo ", self.ipc_reply("yes", ok=False))
+            self.assertIn("Refusing to overwrite", self.output)
+            self.assertEqual(self.rule.read_text(), conflict)
+        self.rule.write_text(previous)
+        self.assertNotIn("sudo ", self.cli("init", "--yes", ok=False))
+        self.assertEqual(self.rule.read_text(), previous)
+        self.ipc_reply("yes")
+        self.assertIn("uses GID 988, expected 1000", self.output)
+        self.assertEqual(self.rule.read_text(), current)
+
+    def test_ipc_repair_requires_verified_owner_and_permissions(self):
+        self.linux_host()
+        self.cli("init", "--skip-ipc", "--skip-cpu")
+        self.rule.write_bytes((self.root / "node/arber-ipc.conf").read_bytes())
+        for directory in ("validator", "bot"):
+            (self.root / "run/arber-ipc" / directory).mkdir(parents=True)
+        for settings in (dict(DENIED="1"), dict(NO_FIX="1")):
+            calls = self.ipc_reply("yes", OWNER="0:0:755", ok=False, **settings)
+            self.assertNotIn("sudo install", calls)
+            self.assertIn("ERROR", self.output)
+            self.assertNotIn("Setup finished", self.output)
+        self.ipc_reply("yes", OWNER="0:0:755")
+        self.assertIn("/validator has UID:GID:mode 0:0:755", self.output)
+        self.assertIn("/bot has UID:GID:mode 0:0:755", self.output)
+        self.assertIn("Ready now and at boot", self.output)
 
     def test_interactive_ipc_requires_approval(self):
         self.linux_host()
