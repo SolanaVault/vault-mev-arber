@@ -88,6 +88,7 @@ class InstallTests(unittest.TestCase):
                 "cp "*)
                     echo ARBER_IMAGE=arber > "$3/.env.example"
                     printf 'ARBER_UID=\nARBER_GID=\n' >> "$3/.env.example"
+                    echo "RUST_LOG=${IMAGE_FILTER:-info}" >> "$3/.env.example"
                     if [[ ${LEGACY:-} == yes ]]; then
                         echo '{}' > "$3/client-config.example.json"
                     else
@@ -1048,6 +1049,56 @@ def invoke(image, payer, action, data=None, fresh=False, approval=None):
         calls = self.cli("init", "--local", "arber:1.2.3")
         self.assertNotIn("curl ", calls)
         self.assertNotIn("docker pull", calls)
+
+    def test_log_default_for_published_and_new_images(self):
+        for level in ("info", "warn"):
+            with self.subTest(level=level):
+                self.cli("init", "--skip-cpu", "--skip-ipc", IMAGE_FILTER=level)
+                for name in (".env", ".env.example"):
+                    lines = (self.root / "node" / name).read_bytes().splitlines()
+                    self.assertEqual([x for x in lines if x.startswith(b"RUST_LOG=")], [b"RUST_LOG=warn"])
+                shutil.rmtree(self.root / "node")
+
+    def test_start_migrates_inherited_log_level_once_after_preflight(self):
+        self.installed_host()
+        env = self.root / "node/.env"
+        example = env.with_name(".env.example")
+        example.write_bytes(example.read_bytes().replace(b"RUST_LOG=warn", b"RUST_LOG=info"))
+        original = env.read_bytes().replace(b"RUST_LOG=warn", b"RUST_LOG=info").replace(b"\n", b"\r\n")
+        original += b"# Keep this comment"
+        env.write_bytes(original)
+        self.assertNotIn(" up -d", self.cli("start", BAD_PROBE="1", ok=False))
+        self.assertEqual(env.read_bytes(), original)
+        calls = self.cli("start")
+        self.assertIn(" up -d --pull never", calls)
+        self.assertIn("RUST_LOG=warn", self.output)
+        self.assertEqual(env.read_bytes(), original.replace(b"RUST_LOG=info", b"RUST_LOG=warn"))
+        self.assertEqual(env.stat().st_mode & 0o777, 0o600)
+        env.write_bytes(original)
+        self.cli("start")
+        self.assertEqual(env.read_bytes(), original)
+
+    def test_start_keeps_operator_log_filters(self):
+        self.installed_host()
+        env = self.root / "node/.env"
+        example = env.with_name(".env.example")
+        base = env.read_bytes()
+        for value in (b"debug", b"error,arber_client=debug", b"info # intentional", b"info\nRUST_LOG=trace"):
+            with self.subTest(value=value):
+                example.write_bytes(b"RUST_LOG=info\n")
+                original = base.replace(b"RUST_LOG=warn", b"RUST_LOG=" + value)
+                env.write_bytes(original)
+                self.cli("start")
+                self.assertEqual(env.read_bytes(), original)
+
+    def test_start_supplies_missing_log_filter(self):
+        self.installed_host()
+        env = self.root / "node/.env"
+        base = env.read_bytes().replace(b"RUST_LOG=warn\n", b"").rstrip()
+        for suffix in (b"", b"\nRUST_LOG=\n"):
+            env.write_bytes(base + suffix)
+            self.cli("start")
+            self.assertEqual(env.read_bytes(), base + b"\nRUST_LOG=warn\n")
 
     def installed_host(self, paired=False):
         self.linux_host()

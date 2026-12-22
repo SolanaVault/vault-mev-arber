@@ -433,6 +433,8 @@ install_image() {
     fi
     chmod 700 "$stage" "$stage/keys" "$stage/data"
     chmod 600 "$stage/.env"
+    python3 -B arber_setup.py --log-default "$stage" ||
+        fail "Cannot prepare logging settings. Check Python 3.8+ and the operator files."
     ipc_rules > "$stage/arber-ipc.conf"
     cat > "$stage/vault-mev.example.json" <<'EOF'
 {
@@ -978,7 +980,13 @@ case "$command_name" in
     cpus) cpu_placement show ;;
     check) check_config ;;
     doctor) shift; doctor "$@" ;;
-    start) [[ $# == 1 ]] || fail "Usage: ./arber start"; lock_installation; preflight; "${compose[@]}" up -d --pull never ;;
+    start)
+        [[ $# == 1 ]] || fail "Usage: ./arber start"
+        lock_installation
+        preflight
+        python3 -B arber_setup.py --log-default node ||
+            fail "Cannot prepare logging settings. Check permissions on node/.env and node/.env.example."
+        "${compose[@]}" up -d --pull never ;;
     stop) lock_installation; "${compose[@]}" stop ;;
     status) runtime_status ;;
     logs) "${compose[@]}" logs --tail 100 -f ;;

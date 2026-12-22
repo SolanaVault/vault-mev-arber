@@ -1,4 +1,4 @@
-"""Propose and verify Arber-only CPU affinity for ./arber init."""
+"""Configure Arber logging defaults and CPU affinity."""
 import json
 import os
 import re
@@ -98,6 +98,45 @@ def inspect_host(show=True):
         if len(cache) < len(online):
             status("WARNING", "L3 topology incomplete. Review cache placement with ./arber cpus.", "      ")
     return plan, masks
+
+
+def log_default(node):
+    """Migrate the old installer default once. Never source the operator's settings."""
+    example = node / ".env.example"
+    env = node / ".env"
+    if node.is_symlink() or env.is_symlink() or example.is_symlink():
+        return
+    template = example.read_bytes() if example.is_file() else b""
+    original = env.read_bytes()
+
+    def write(path, before, after):
+        with tempfile.TemporaryDirectory(dir=node) as tmp:
+            staged = Path(tmp) / path.name
+            staged.write_bytes(after)
+            staged.chmod(0o600)
+            if path.is_symlink() or path.read_bytes() != before:
+                raise OSError("Settings changed during setup")
+            os.replace(staged, path)
+
+    def filters(data):
+        return [line for line in data.splitlines() if re.match(rb"^\s*(?:export\s+)?RUST_LOG\b", line)]
+
+    legacy = filters(template) == [b"RUST_LOG=info"]
+    current = filters(original)
+    if not current:
+        newline = b"\r\n" if b"\r\n" in original else b"\n"
+        updated = original + (b"" if original.endswith(b"\n") else newline) + b"RUST_LOG=warn" + newline
+    elif current == [b"RUST_LOG="] or (legacy and current == [b"RUST_LOG=info"]):
+        updated = re.sub(rb"^RUST_LOG=(?:info)?(?=\r?$)", b"RUST_LOG=warn", original, flags=re.M)
+    else:
+        updated = original
+    if updated != original:
+        write(env, original, updated)
+        if node == NODE:
+            status("OK", "Set RUST_LOG=warn. Edit node/.env to change the log level.")
+    # Update the local example last so a later explicit choice of info sticks.
+    if legacy:
+        write(example, template, re.sub(rb"^RUST_LOG=info", b"RUST_LOG=warn", template, flags=re.M))
 
 
 def update_env(original, plan):
@@ -223,6 +262,12 @@ def configure(yes, *, doctor=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--log-default"]:
+        try:
+            log_default(Path(sys.argv[2]))
+        except OSError:
+            sys.exit(1)
+        sys.exit(0)
     try:
         sys.exit(configure("--yes" in sys.argv[1:], doctor="--doctor" in sys.argv[1:]))
     except UnicodeError:
