@@ -32,7 +32,7 @@ class InstallTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         for name in ("arber", "arber_cpu.py", "arber_setup.py", "arber_validator.py", "arber_status.py",
-                     "arber_upgrade.py"):
+                     "arber_upgrade.py", "arber_settlement.py"):
             shutil.copy(Path(__file__).resolve().parents[1] / name, self.root)
         self.checksum = hashlib.sha256(b"archive").hexdigest() + "  arber.tar"
         self.stub("id", "echo 1000")
@@ -41,7 +41,7 @@ class InstallTests(unittest.TestCase):
         self.stub("curl", r"""
             base=https://github.com/SolanaVault/vault-mev-arber/releases
             case "${!#}" in
-                "$base/latest") echo "$base/tag/v1.2.3" ;;
+                "$base/latest") echo "${LATEST_URL:-$base/tag/v1.2.3}" ;;
                 "$base/download/v1.2.3/arber.tar.sha256") echo "$CHECKSUM" ;;
                 "$base/download/v1.2.3/arber.tar")
                     while [[ $1 != -o ]]; do shift; done
@@ -63,6 +63,7 @@ class InstallTests(unittest.TestCase):
                 "image load") echo "Loaded image: arber:1.2.3" ;;
                 "image inspect")
                     case "$4" in
+                        *operator-schema*) echo "<no value>" ;;
                         *Labels*) echo "${VERSION:-1.2.3}" ;;
                         *Architecture*) echo linux/amd64 ;;
                         *Id*) echo "${IMAGE_ID:-original}" ;;
@@ -165,12 +166,21 @@ class InstallTests(unittest.TestCase):
                 "image load") echo "Loaded image: arber:1.2.3" ;;
                 "image inspect")
                     case "$4" in
+                        *operator-schema*)
+                            if [[ -n ${PAIR:-} && $5 == "$new" ]]; then echo 2; else echo "<no value>"; fi ;;
                         *Labels*) if [[ $5 == arber:1.2.3 ]]; then echo 1.2.3; else echo "${VERSION:-1.2.2}"; fi ;;
                         *Architecture*) echo linux/amd64 ;;
                         *Id*) if [[ $5 == arber:1.2.3 ]]; then echo "$new"; else echo "$old"; fi ;;
                     esac ;;
                 "run "*)
-                    if [[ ${!#} == --check-config ]]; then
+                    if [[ $* == *"--operator profile"* ]]; then
+                        printf '{"payer":"%s","protocol":11,"program":"B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE","program_accounts":[]}\n' "$TEST_PAYER"
+                    elif [[ $* == *"--operator prepare"* ]]; then
+                        echo '{"ready":true,"reserve":897000}'
+                    elif [[ $* == *"--operator preflight"* ]]; then
+                        if [[ -n ${BAD_SERVICE:-} ]]; then echo "getVaultMevStatus sensitive" >&2; exit 1; fi
+                        echo '{"history":false,"rules":29}'
+                    elif [[ ${!#} == --check-config ]]; then
                         echo "sensitive" >&2
                         if [[ -n ${EDIT_CFG:-} ]]; then printf '\nUSER_EDIT=1\n' >> node/.env; fi
                         [[ -z ${BAD_CONFIG:-} ]] || exit 1
@@ -188,7 +198,8 @@ class InstallTests(unittest.TestCase):
                     if [[ $* == *" config --format json" ]]; then
                         mask=1-7
                         if [[ -n ${DRIFT:-} && $ref == arber:1.2.3 ]]; then mask=0; fi
-                        printf '{"services":{"arber":{"image":"%s","environment":{"ARBER_IMAGE":"%s"},"cpuset":"%s"}}}\n' "$ref" "$ref" "$mask"
+                        payment=$(sed -n 's/^ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=//p' node/.env | tr -d '\r')
+                        printf '{"services":{"arber":{"image":"%s","environment":{"ARBER_IMAGE":"%s","ARBER_VAULT_MEV_PRIORITY_FEE_WALLET":"%s"},"cpuset":"%s","volumes":[{"type":"bind","source":"%s/node/keys","target":"/run/secrets/arber","read_only":true}]}}}\n' "$ref" "$ref" "$payment" "$mask" "$PWD"
                     elif [[ $* == *" up -d "*"--wait"* ]]; then
                         cp node/.image-id live
                         if [[ $ref == arber:1.2.3 && -n ${UNHEALTHY:-} ]]; then exit 1; fi
@@ -197,6 +208,54 @@ class InstallTests(unittest.TestCase):
                 *) exit 73 ;;
             esac
         """)
+
+    def test_migrate_v0312_stages_before_stop_and_resumes_after_validator_upgrade(self):
+        self.upgrade_fixture("arber:0.3.12")
+        # Isolate this subprocess test from any real validator running on the test host.
+        with (self.root / "arber_settlement.py").open("a") as helper:
+            helper.write("\nlaunch = lambda: (None, None)\n"
+                         "def rpc(method):\n"
+                         "    if os.environ.get('OLD_VALIDATOR'): return {}\n"
+                         "    return dict(enabled=True, protocolVersion=11, settlementProgram=PROGRAM,\n"
+                         "                priorityFeeWallet=os.environ['TEST_PAY'])\n")
+        self.env = self.env.replace(b"sensitive", b"So11111111111111111111111111111111111111112")
+        (self.node / ".env").write_bytes(self.env)
+        payment = self.root / "existing.json"
+        payment.write_bytes(b"fixture")
+        for key in (payment, self.node / "keys/payer.json"):
+            key.chmod(0o600)
+        self.stub("solana-keygen", """
+            [[ $1 == pubkey ]] || exit 1
+            if [[ $2 == */payer.json ]]; then echo "$TEST_PAYER"; else echo "$TEST_PAY"; fi
+        """)
+        settings = dict(VERSION="0.3.12", PAIR="yes", ARBER_PRIORITY_FEE_KEYPAIR=str(payment),
+                        TEST_PAYER="FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z",
+                        TEST_PAY="6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH")
+        calls = self.cli("upgrade", STATE="running", OLD_VALIDATOR="1", ok=False, **settings)
+        self.assertIn("./arber stop", self.output)
+        calls = self.cli("upgrade", STATE="exited", OLD_VALIDATOR="1", ok=False, **settings)
+        self.assertIn("No SOL sent", self.output)
+        self.assertNotIn("--operator prepare", calls)
+        self.assertTrue((self.node / "vault-mev.generated.json").is_file())
+        self.assertEqual((self.node / ".env").read_bytes(), self.env)
+        self.cli("upgrade", STATE="exited", BAD_SERVICE="1", ok=False, **settings)
+        self.assertIn("getVaultMevStatus", self.output)
+        self.assertNotIn("sensitive", self.output)
+        self.assertEqual((self.node / ".env").read_bytes(), self.env)
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
+        calls = self.cli("upgrade", STATE="exited", **settings)
+        self.assertIn("Vault index covers all 29", self.output)
+        expected = self.env.replace(self.old, b"arber:1.2.3")
+        expected += b"\r\nARBER_VAULT_MEV_PRIORITY_FEE_WALLET=" + settings["TEST_PAY"].encode() + b"\r\n"
+        self.assertEqual((self.node / ".env").read_bytes(), expected)
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.new_id)
+        self.assertEqual(next(self.node.glob(".before-upgrade-*/.env")).read_bytes(), self.env)
+        self.assertNotIn("up -d", calls)
+        self.assertNotIn("--operator apply", calls)
+        self.assertNotIn("--fund-new", calls)
+        self.assertNotIn("--mount", calls)
+        for path in (payment, self.node / "keys/payer.json", self.node / "data/journal"):
+            self.assertEqual(path.read_bytes(), b"fixture")
 
     def test_upgrade_preserves_installation_and_stays_stopped(self):
         self.upgrade_fixture()
@@ -548,12 +607,14 @@ class InstallTests(unittest.TestCase):
     def test_status_checks_install_and_reports_stopped_without_probing(self):
         self.assertNotIn("docker ", self.cli("status", ok=False))
         self.assertIn("./arber init", self.output)
-        self.cli("init", "--skip-ipc", "--skip-cpu")
+        self.cli("init", "--skip-ipc", "--skip-cpu", IMAGE_ID="sha256:" + "a" * 64)
         (self.root / "calls").write_text("")
         self.stub("docker", r"""
             case "$1 $2" in
                 "container ls") printf '%064d\n' 1 ;;
-                "container inspect") echo '{"state":"exited","exit":0,"oom":false,"oneoff":"False","version":"1.2.3","image":"original"}' ;;
+                "container inspect")
+                    printf '{"state":"exited","exit":0,"oom":false,"oneoff":"False","version":"1.2.3","image":"%s"}\n' "$(cat node/.image-id)" ;;
+                "image inspect") echo 1.2.3 ;;
                 *) exit 99 ;;
             esac
         """)
@@ -561,7 +622,9 @@ class InstallTests(unittest.TestCase):
         self.assertIn("01  Arber container", self.output)
         self.assertIn("WARNING  Stopped", self.output)
         self.assertIn("OK  v1.2.3 matches", self.output)
-        self.assertIn("Checks passed 1    Warnings 1    Errors 0", self.output)
+        self.assertIn("OK  v1.2.3 is up to date", self.output)
+        self.assertIn("Checks passed 2    Warnings 1    Errors 0", self.output)
+        self.assertNotIn("./arber upgrade", self.output)
         self.assertNotIn("docker run", calls)
         self.assertNotIn("docker compose", calls)
         self.cli("status", terminal=True)
@@ -569,6 +632,61 @@ class InstallTests(unittest.TestCase):
         self.assertIn("\033[32mOK\033[0m", self.output)
         self.cli("status", terminal=True, NO_COLOR="1")
         self.assertNotIn("\033[", self.output)
+
+    def test_status_suggests_only_a_newer_release_without_installing(self):
+        self.upgrade_fixture()
+        releases = "https://github.com/SolanaVault/vault-mev-arber/releases"
+        calls = self.cli("status", VERSION="1.2.9", LATEST_URL=releases + "/tag/v1.2.10", terminal=True)
+        self.assertIn("\033[33mWARNING\033[0m  v1.2.10 available (installed v1.2.9)", self.output)
+        self.assertIn("Run ./arber upgrade", self.output)
+        self.assertIn("--head --retry 0 --max-time 3", calls)
+        self.assertIn(releases + "/latest", calls)
+        self.assertEqual(calls.count("curl "), 1)
+        for action in ("/download/", "docker run", "docker pull", "docker image load", "docker compose"):
+            self.assertNotIn(action, calls)
+        self.assertEqual((self.node / ".env").read_bytes(), self.env)
+        self.assertEqual((self.node / ".image-id").read_bytes(), self.old_id)
+        self.cli("status", VERSION="1.2.10")
+        self.assertIn("newer than the latest release", self.output)
+        self.assertNotIn("./arber upgrade", self.output)
+
+    def test_status_uses_installed_release_after_a_stopped_upgrade(self):
+        self.upgrade_fixture()
+        self.cli("upgrade", STATE="exited")
+        self.stub("docker", r"""
+            case "$1 $2" in
+                "container ls") printf '%064d\n' 1 ;;
+                "container inspect") echo '{"state":"exited","exit":0,"oom":false,"oneoff":"False","version":"1.2.2","image":"old"}' ;;
+                "image inspect") [[ $5 == "$(cat node/.image-id)" ]] && echo 1.2.3 ;;
+                *) exit 99 ;;
+            esac
+        """)
+        self.cli("status")
+        self.assertIn("Last container image", self.output)
+        self.assertIn("v1.2.3 is up to date", self.output)
+        self.assertNotIn("./arber upgrade", self.output)
+
+    def test_status_update_unavailable_is_advisory_and_sanitized(self):
+        self.upgrade_fixture()
+        for url in ("https://other.invalid/tag/v9.0.0",
+                    "https://github.com/SolanaVault/vault-mev-arber/releases/tag/v2.0.0-rc1"):
+            self.cli("status", LATEST_URL=url)
+            self.assertIn("Latest release unavailable", self.output)
+            self.assertNotIn("./arber upgrade", self.output)
+            self.assertNotIn(url, self.output)
+        self.stub("curl", 'echo "sensitive" >&2; exit 28')
+        self.cli("status")
+        self.assertIn("No container created", self.output)
+        self.assertIn("Latest release unavailable", self.output)
+        self.assertNotIn("sensitive", self.output)
+        self.assertNotIn("./arber upgrade", self.output)
+
+    def test_status_legacy_installation_needs_migration(self):
+        self.upgrade_fixture()
+        (self.node / "client-config.json").touch()
+        self.cli("status")
+        self.assertIn("manual migration", self.output)
+        self.assertNotIn("./arber upgrade", self.output)
 
     def test_status_docker_error_is_actionable(self):
         self.cli("init", "--skip-ipc", "--skip-cpu")

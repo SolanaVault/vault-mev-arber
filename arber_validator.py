@@ -39,7 +39,7 @@ def option(args, name):
 
 def config_issues(filename):
     if not filename or not os.path.isabs(filename):
-        yield ("Vault MEV needs an absolute config path. Merge node/vault-mev.example.json "
+        yield ("Vault MEV needs an absolute config path. Merge the generated IPC and index settings "
                f"into the validator config and add {CONFIG_FLAG} to the validator command.")
         return
     try:
@@ -52,7 +52,7 @@ def config_issues(filename):
                "with node/vault-mev.example.json manually.")
         return
     if not isinstance(config, dict):
-        yield "The --vault-mev-config file must contain an object. Compare it with node/vault-mev.example.json."
+        yield "The --vault-mev-config file must contain an object. Check the validator settings from ./arber init."
         return
     print(f"Vault MEV config on disk  {ascii(filename)}")
     if config.get("ipc_control_path") != str(IPC / "control"):

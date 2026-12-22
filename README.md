@@ -4,17 +4,22 @@ Run Arber in Docker on the same host as your Vault MEV validator. The installer
 downloads a [versioned image](https://github.com/SolanaVault/vault-mev-arber/releases)
 and prepares the matching deployment files. No registry login is required.
 
-**Starting Arber enables live trading.** Installation and offline checks do
-not start the bot. Use a dedicated payer and review the release before starting.
+**Starting Arber enables live trading.** Vault arbs pay the net gain as the
+leader's priority fee in a second transaction. Setup can send one account
+setup transaction after your explicit approval. It never starts trading.
+Already running v0.3.12? Follow [the migration steps](#migrate-from-v0312).
 
 ## Before you start
 
 - Use a Linux AMD64 host with Docker Engine, Docker Compose v2 or newer, Bash, curl,
-  sha256sum, Git and Python 3.8+ (standard library only). Automatic socket directory
+  sha256sum, Git, `solana-keygen` and Python 3.8+ (standard library only). Automatic socket directory
   setup uses `sudo` and `systemd-tmpfiles`.
   Run `./arber` as the **non-root validator user** with access to the local Docker
   engine. Check that the numeric UID maps to the validator user on the host.
-- The validator needs built-in Vault MEV with [stream protocol v10](https://github.com/SolanaVault/vault-mev-api/tree/cfe5973d6a150d985788adaf9c88ed60469352f1).
+- Use a validator with [Vault MEV protocol v11](https://github.com/SolanaVault/vault-mev-api/tree/41ef70ed8069b9888f8c003b18a95d7b73bf67ab),
+  priority fee settlement, `getVaultMevStatus`, `getVaultMevProgramAccounts`
+  and `getVaultMevProgramAccountsStatus`. The cluster must support the matching
+  swapper and SPL Token `UnwrapLamports` instruction. Doctor simulates that path.
   Arber uses local RPC, the account socket and two-way Unix socket connections.
   An ordinary RPC endpoint alone cannot run it.
 - Use a dedicated test payer first. Never mount validator identity, voting keys or the
@@ -39,7 +44,7 @@ checks stop startup.
 
 Each step reports **OK**, **WARNING** or **ERROR**. A warning includes a next
 step and lets setup continue. An error stops setup. Run as the validator user
-and review the two prompts. Pressing Enter declines a change.
+and review each prompt. Pressing Enter declines a change.
 
 In a terminal, `init`, `doctor` and `status` show **OK** in green, **WARNING** in yellow
 and **ERROR** in red. Redirected output stays plain. Use `NO_COLOR=1 ./arber doctor`
@@ -52,10 +57,46 @@ or set `NO_COLOR=1` for any of the three commands to disable color in a terminal
    to test them in Docker and save them in `node/.env`. The installer never
    changes the validator's CPU affinity or starts or restarts any service.
 
-**Already installed?** Run `./arber init` again without a version. This reuses
-the image and `node/`, including keys and data. Only the CPU settings can
-change in `node/.env`, after approval. Supply the cleanup wallet and payer
-yourself as described in step 3.
+3. On the first run, stop at the missing payer warning. Install a dedicated,
+   funded trading key as `node/keys/payer.json` with mode 0600. Set
+   `ARBER_ATA_CLEANER_DESTINATION_WALLET` in `node/.env` or enter the public
+   address at the next prompt. Use distinct trading, validator identity,
+   cleanup and payment addresses. Leave SOL with the trader for rent and fees.
+4. Run `./arber init --skip-cpu` again. It keeps the installed image and
+   existing files, derives the trading address and prepares settlement.
+   Apply the [validator settings](#2-connect-the-local-validator) it prints.
+   If local RPC isn't ready, finish that step and rerun the command.
+
+### Payment wallet and setup transaction
+
+The validator alone signs the payment transaction. The installer reuses the
+signer on the running validator or the one saved at setup. If you have an
+existing signer elsewhere, supply its absolute path on the host before setup
+with `export ARBER_PRIORITY_FEE_KEYPAIR=/absolute/path/payment.json`.
+Use an ordinary keypair file owned by the validator user with mode 0600.
+Keep this key **outside every Docker mount**, including `node/keys/` and
+the data directory. Never put a private key or the keypair path in `node/.env`.
+
+If needed, approve creating `node/validator-keys/priority-fee.json` and
+back it up securely. Only its public address goes into the container.
+Keep `node/.settlement.json` for retries. It records public addresses, the
+host path and provisioning state. Restore a missing signer from backup.
+
+Setup queries the cluster's rent for a zero-data system account. It can
+fund a newly generated signer to exactly this amount, initialize the trader's
+snapshot and create its wrapped SOL account, skipping existing accounts.
+Review the cluster, addresses, fee and total lamports before approving the
+simulated transaction. It uses only the trading key. **Neither `--yes` nor
+noninteractive execution authorizes a transfer**, key generation or validator
+config edits. Declining leaves setup pending.
+
+Never deposit extra SOL into the payment wallet, spend from it or reuse it.
+After a successful pair, the trader recovers its base fee and the signer
+returns to exact rent. If the balance changes, stop Arber and allow outstanding
+blockhashes to expire. Reconcile both transactions and the current rent before
+restoring the reserve. After a timeout, check the trading wallet's recent
+transactions and rerun setup. It won't automatically fund an existing or
+previously submitted address.
 
 Without a terminal, setup reports recommendations and leaves host directories
 and CPU settings unchanged. Put these optional flags before a version,
@@ -173,11 +214,26 @@ Without systemd, create `/run/arber-ipc` as root:root with mode 0755 and its
 `validator` and `bot` directories as the validator user and group with mode 0700.
 Repeat this at every boot before the validator starts.
 
-**Validator settings** can stay as they are if they already use the paths below.
-Merge the settings from `node/vault-mev.example.json` into your validator's Vault MEV
-configuration. Preserve any other validator settings. For a new installation you can
-use the example as a starting point. The validator takes an absolute path via
-`--vault-mev-config /absolute/path/to/vault-mev.json`. Use these IPC settings.
+**Validator settings** come from the image and your trading public key.
+Use the paths printed by setup. It discovers the running validator's config
+or accepts `ARBER_VALIDATOR_CONFIG=/absolute/path/to/vault-mev.json` on the host.
+For an existing JSON file, approve the backup and merge or merge the generated
+file manually. Preserve unrelated settings. JSON5 needs a manual merge.
+For a new service use `node/vault-mev.generated.json` directly.
+Use the two flags below with your actual absolute paths.
+
+```sh
+--vault-mev-config /absolute/path/to/vault-mev.json
+--vault-mev-priority-fee-keypair /absolute/path/to/payment.json
+```
+
+Set `VAULT_MEV_PROGRAM_ID=B6k1xRwxA9GitJxEPz7NjHFv4Q9tTPChncj7cFhxLgsE`
+in the **validator service environment**. Confirm that the service can
+read the signer. Use the complete generated index for the trading payer.
+The IPC excerpt below alone is insufficient. Arber uses Vault program
+account discovery, so native account indexes are optional. Check other RPC
+clients before removing any indexes. Keep local RPC transaction history
+enabled if you need historical landing reports.
 
 ```json
 {
@@ -225,10 +281,11 @@ without quotes or shell expressions.
 | Variable | Value |
 | --- | --- |
 | `ARBER_ATA_CLEANER_DESTINATION_WALLET` | Required. Public address of a wallet you control, distinct from the payer. Token cleanup sends residual tokens here. |
+| `ARBER_VAULT_MEV_PRIORITY_FEE_WALLET` | Public signer address set by setup. Priority fee settlement is always enabled. |
 | `ARBER_MAX_POOLS` | Optional. The pool limit defaults to 7500. Use a positive integer to set a cap. Zero removes the cap and can increase memory use. |
 
-Keep keypairs, seed phrases and other secrets out of `node/.env`. Run the check
-before supplying a payer. Restart the container after changing settings.
+Keep keypairs, seed phrases and other secrets out of `node/.env`. Restart the
+container after changing settings.
 
 For **v0.3.9**, the installer instead creates `node/client-config.json`. Set
 `ata_cleaner_destination_wallet` and `max_pools` there and review that release's
@@ -238,7 +295,7 @@ dry run and simulation settings before starting.
 ./arber check
 ```
 
-Install the separate bot payer at `node/keys/payer.json` with mode 0600. Keep
+Confirm the separate bot payer is at `node/keys/payer.json` with mode 0600. Keep
 `node/data/` writable by this user. Stop any previous bot before the connection test.
 
 ```sh
@@ -276,7 +333,8 @@ with `ARBER_VALIDATOR_PID=12345 ./arber doctor`, replacing `12345` with its PID.
 | What doctor checks | What to do if it reports a problem |
 | --- | --- |
 | Effective UID and launch flags in Linux `/proc` | Check the validator service or launcher. Match its user to Arber and verify the absolute config path. |
-| File passed to `--vault-mev-config` | Merge the fields from `node/vault-mev.example.json` into that file. Keep other validator settings. |
+| File passed to `--vault-mev-config` | Merge the generated IPC and index settings. Keep other validator settings. |
+| Vault settlement and index | Check the loaded v11 signer and program, reserve, payer snapshot, WSOL account, unwrap simulation and query coverage. Apply validator changes and restart before retrying. |
 | Control and account sockets | Run `./arber init` for missing directories. If the socket is outside the mount despite the correct `ipc_control_path`, upgrade the validator. Check for another bot and review startup logs for missing listeners. |
 | RPC `getHealth` and a WebSocket handshake | Check the RPC flags above. If the validator is catching up, wait and rerun `./arber doctor`. |
 
@@ -286,8 +344,9 @@ wait for catch-up and rerun the checks.
 
 The probes use only the two loopback endpoints above. With custom endpoints in
 v0.3.9, check them manually. Doctor inspects Unix socket files and Linux listener
-state without taking the control connection. It never edits the validator,
-starts trading, or checks funding or stream protocol compatibility.
+state without taking the control connection. Doctor verifies public addresses
+with `solana-keygen pubkey` on the host. The preflight container has no key
+mounts. Doctor never edits the validator, signs, sends or starts trading.
 
 ## 4. Start explicitly
 
@@ -309,8 +368,9 @@ every validator restart using `./arber stop` and `./arber start`.
 ### Read the running status
 
 Run `./arber status` from the checkout you used to start the bot. It reads
-Docker and the local HTTP endpoints. It never starts or restarts a container,
-reads a payer key or opens the validator's control socket.
+Docker and the local HTTP endpoints, then checks GitHub for a newer release.
+It never downloads an image, starts or restarts a container, reads a payer key
+or opens the validator's control socket.
 
 | What to look for | How to interpret it |
 | --- | --- |
@@ -320,6 +380,14 @@ reads a payer key or opens the validator's control socket.
 | Stream readiness | `/readyz` checks the recent validator stream and Clock, plus validation sync when enabled. A running process can still be waiting for this data. |
 | Process usage and pools | CPU is measured in cores and RSS is resident memory. Pool updates count changes since the process started. The last replay lag sample measures validator replay, separately from Clock age. |
 | Vault MEV activity | Submission results and successful results are cumulative since process start. They can include retries. They do not measure unique profitable trades. |
+| Payment signer and reserve | The loaded signer and program must match. A confirmed reserve discrepancy stops the packaged process. |
+| Priority fees and Vault index | Only rooted payments count toward paid lamports. Pending payments await finality. Check capacity warnings before the index runs out of space. |
+| Checking for updates | Compares the installed image with the latest GitHub release. A newer release shows both versions and suggests `./arber upgrade`. Older JSON installations get manual migration guidance. |
+
+The update check requests only HTTP headers and times out after three seconds.
+If GitHub is unreachable, the local report remains available and the check
+shows a warning. A stopped installation uses its recorded image ID, even if
+the last container ran an older version.
 
 During startup, wait for the first updates and check again. If readiness stays
 red, look at `./arber logs`. Missing metrics on `127.0.0.1:9464` produce a warning
@@ -329,6 +397,32 @@ another process's local metrics.
 Errors return exit code 1. Warnings alone return 0, including during startup
 or after a clean stop. For a strict readiness check use `/readyz` as shown above.
 Use `./arber doctor` for installation checks before starting.
+
+## Migrate from v0.3.12
+
+Plan a validator maintenance window. Back up `node/` and your validator
+configuration securely. Keep the old image and validator binary for recovery.
+
+1. Run `git pull --ff-only` on `main` in this checkout. Install
+   `solana-keygen` for the validator user. Keep your existing payer, cleanup
+   wallet, CPU masks, pool cap and data. Run `./arber upgrade` interactively.
+2. With the old bot running, upgrade prepares the signer and validator
+   settings, then exits with instructions. This pause is expected. The
+   running container and installed image pin stay in place. No SOL is sent.
+3. Run `./arber stop`. Update the validator to a v11 build supporting
+   `getVaultMevStatus`. Apply the printed signer, program and generated index
+   settings as described above. Restart the validator and wait for catch-up.
+4. Rerun `./arber upgrade` while stopped. Review the setup simulation and
+   approve any missing accounts. Only after preflight passes does upgrade
+   add the payment public address, change the image and save its ID.
+   If you started with a stopped bot, complete these steps as prompted.
+   A failed preflight leaves the old pin in place. Keep the signer and
+   rerun `./arber upgrade` after correcting the problem.
+5. Run `./arber doctor`, then `./arber start` when ready to trade.
+   Check `./arber status`. The migration never starts a stopped bot.
+
+An image rollback across this boundary also requires the matching old
+validator and config. Restoring local files cannot reverse on-chain setup.
 
 ## Upgrade to the latest image
 
@@ -341,7 +435,7 @@ If your checkout predates the upgrade command, switch to `main` and run
 ./arber status
 ```
 
-**A running bot restarts and resumes live trading automatically.** The restart
+**Within the same protocol, a running bot restarts and resumes live trading automatically.** The restart
 applies any saved settings you have edited since the last start. To review
 the new version before trading, run `./arber stop` first. A stopped bot stays
 stopped. Run `./arber doctor` before your next `./arber start`.
@@ -351,7 +445,7 @@ and restart if your version is current or newer. It checks the archive's
 SHA-256, verifies the Linux AMD64 image and tests your settings offline.
 This uses the release archive even if you originally installed by registry digest.
 
-Only `ARBER_IMAGE` in `node/.env` and the ID in `node/.image-id` change. The
+After migration, only `ARBER_IMAGE` in `node/.env` and the ID in `node/.image-id` change. The
 command keeps your Compose file, CPU placement, wallet settings, pool limit,
 keys, IPC paths and data mounts. It does not rerun CPU selection or change
 the validator. A stopped container can still show the previous version in

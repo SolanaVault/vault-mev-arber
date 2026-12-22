@@ -139,7 +139,11 @@ def api_rows(starting, now):
 
 # Only read known series with the Arber service label. Never surface label values.
 SERIES = {b"process_cpu_percent", b"process_rss_bytes", b"pools_loaded_total", b"pools_updated_total",
-          b"node_replay_lag_ms", b"vault_mev_submit_result_total"}
+          b"node_replay_lag_ms", b"vault_mev_submit_result_total", b"vault_mev_payment_pending",
+          b"vault_mev_payment_rooted_total", b"vault_mev_payment_lamports_total",
+          b"vault_mev_payment_not_rooted_total", b"vault_mev_payment_last_rooted_seconds",
+          b"vault_index_status_up", b"vault_index_coverage_ok", b"vault_index_remaining_bytes",
+          b"vault_index_bulk_remaining_bytes", b"vault_index_bulk_days_remaining"}
 
 
 def parse_metrics(data):
@@ -200,10 +204,69 @@ def metric_rows():
         yield "OK", "Vault MEV since start", f"{total:,.0f} results, {values.get('success', 0):,} successful"
     else:
         yield "OK", "Vault MEV since start", "No submission results reported yet"
+    if any(name.startswith("vault_mev_payment_") for name in values):
+        rooted = values.get("vault_mev_payment_rooted_total", 0)
+        amount = values.get("vault_mev_payment_lamports_total", 0)
+        pending = values.get("vault_mev_payment_pending", 0)
+        lost = values.get("vault_mev_payment_not_rooted_total", 0)
+        last = values.get("vault_mev_payment_last_rooted_seconds")
+        age = f", last rooted {max(0, int(time.time() - last)):,}s ago" if last else ""
+        yield "OK", "Priority fees since start", f"{rooted:,.0f} rooted, {amount:,.0f} lamports{age}", \
+            f"{pending:,.0f} awaiting root, {lost:,.0f} without root proof. Only rooted payments count."
+    if "vault_index_status_up" in values:
+        if not values["vault_index_status_up"] or not values.get("vault_index_coverage_ok"):
+            yield "ERROR", "Vault index", "Coverage unavailable or incomplete", \
+                "Run ./arber doctor and check validator logs and index settings."
+        else:
+            remaining = values.get("vault_index_remaining_bytes")
+            bulk = values.get("vault_index_bulk_remaining_bytes")
+            days = values.get("vault_index_bulk_days_remaining")
+            text = "Covered"
+            if remaining is not None and bulk is not None:
+                text += f", {remaining / 2**20:.1f} MiB free ({bulk / 2**20:.1f} MiB bulk)"
+            if days is not None:
+                text += f", estimated {days:.1f} days of bulk growth"
+            low = remaining == 0 or bulk == 0 or (days is not None and days <= 7)
+            yield ("WARNING" if low else "OK"), "Vault index", text, \
+                "Review index capacity and plan a validator snapshot restore." if low else ""
+
+
+def payment_rows(node):
+    # Status is read-only and works with a stopped container. No key files or IPC connections.
+    from arber_settlement import ADDRESS, FAILURES, PAYMENT, rpc, service_matches, setting
+    try:
+        if not (node / ".env").is_file():
+            return
+        data = (node / ".env").read_bytes()
+        if PAYMENT.encode() not in data:
+            return
+        payment = setting(data, PAYMENT)
+        if not ADDRESS.fullmatch(payment):
+            yield "ERROR", "Payment signer", "Address missing", "Run ./arber init to finish setup."
+            return
+        service = rpc("getVaultMevStatus")
+        if service_matches(service, payment):
+            yield "OK", "Payment signer", "Vault v11, validator signer and settlement program match"
+        else:
+            yield "ERROR", "Payment signer", "Validator settings differ", \
+                "Stop Arber and check ./arber doctor before restarting."
+        commitment = {"commitment": "confirmed"}
+        rent = rpc("getMinimumBalanceForRentExemption", [0, commitment])
+        wallet = rpc("getAccountInfo", [payment, dict(commitment, encoding="base64")])["value"]
+        if (isinstance(wallet, dict) and wallet.get("owner") == "1" * 32 and wallet.get("space") == 0
+                and wallet.get("executable") is False and rent > 0 and wallet.get("lamports") == rent):
+            yield "OK", "Payment reserve", f"Exactly {rent:,} lamports at confirmed commitment"
+        else:
+            yield "ERROR", "Payment reserve", "Missing, invalid or off rent", \
+                "Stop Arber, let outstanding blockhashes expire and reconcile. Do not top up automatically."
+    except FAILURES:
+        yield "WARNING", "Payment checks", "Cannot verify local validator", \
+            "Run ./arber doctor and check the local full RPC and Vault version."
 
 
 def report(project, node=Path("node")):
     found = containers(project)
+    yield from payment_rows(node)
     if not found:
         yield "WARNING", "Arber container", "No container created", START
         return

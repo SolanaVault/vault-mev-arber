@@ -7,6 +7,7 @@
 !/arber_setup.py
 !/arber_status.py
 !/arber_upgrade.py
+!/arber_settlement.py
 !/arber_validator.py
 !/tests/
 !/tests/test_arber_cpu.py
@@ -14,6 +15,7 @@
 !/tests/test_arber_status.py
 !/tests/test_arber_validator.py
 !/tests/test_install.py
+!/tests/test_arber_settlement.py
 !/.github/
 !/.github/workflows/
 !/.github/workflows/release.yml

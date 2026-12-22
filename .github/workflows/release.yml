@@ -60,6 +60,11 @@ jobs:
           ./arber init --skip-ipc --skip-cpu --local "arber:${TAG#v}"
           test ! -e node/client-config.json
           test ! -e node/client-config.example.json
+          [[ $(docker image inspect --format '{{index .Config.Labels "org.solanavault.arber.operator-schema"}}' "$LOCAL_ID") == 2 ]]
+          docker run --rm --pull never --network none "$LOCAL_ID" --operator profile \
+            --payer-pubkey FVen3X669xLzsi6N2V91DoiyzHzg1uAgqiT8jZ9nS96Z |
+            jq -e '.protocol == 11 and (.program_accounts | length > 0)'
+          sed -i 's/^ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=.*/ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=6x5SYnLroiN7WYq8NQYU9KHcH4YjpBbwpUfVu3EB7ieH/' node/.env
           sed -i 's/^ARBER_ATA_CLEANER_DESTINATION_WALLET=.*/ARBER_ATA_CLEANER_DESTINATION_WALLET=So11111111111111111111111111111111111111112/' node/.env
           echo 'ARBER_MAX_POOLS=1250' >> node/.env
           ./arber check | grep -F 'max_pools=1250'

@@ -69,6 +69,7 @@ gid=$(id -g)
 if (( step_number )); then ok "UID $uid, GID $gid"; fi
 # Use the operator files in this checkout, regardless of ambient Compose overrides.
 unset ARBER_IMAGE ARBER_UID ARBER_GID ARBER_DATA_DIR ARBER_ALLOWED_CPUS COMPOSE_FILE
+unset ARBER_VAULT_MEV_PRIORITY_FEE_WALLET
 project=vault-mev-arber
 compose=(docker compose --env-file node/.env -p "$project" -f node/compose.yaml)
 
@@ -85,8 +86,19 @@ fetch() {
 }
 
 releases=https://github.com/SolanaVault/vault-mev-arber/releases
-resolve_release() {
+latest_release() {
     local latest
+    latest=$(fetch "$@" -o /dev/null -w '%{url_effective}' "$releases/latest") || return 1
+    tag=${latest##*/}
+    [[ $latest == "$releases/tag/$tag" && $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# Compare validated release tags numerically (v0.3.12 is newer than v0.3.9).
+newer_release() {
+    [[ $1 != "$2" && $(printf '%s\n' "$1" "$2" | sort -V | head -n 1) == "$2" ]]
+}
+
+resolve_release() {
     step "Checking GitHub release"
     [[ $# -le 1 ]] || fail "Use ./arber init or ./arber init vX.Y.Z."
     command -v curl >/dev/null || fail "Install curl and rerun ./arber $command_name."
@@ -94,10 +106,8 @@ resolve_release() {
         tag=$1
     else
         # Resolve once so a new release cannot mix assets from two versions.
-        latest=$(fetch --max-time 60 -o /dev/null -w '%{url_effective}' "$releases/latest") ||
+        latest_release --max-time 60 ||
             fail "Cannot resolve the latest release. Check access to $releases/latest and retry."
-        tag=${latest##*/}
-        [[ $latest == "$releases/tag/$tag" ]] || fail "Unexpected redirect. Verify $releases before retrying."
     fi
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "Expected vX.Y.Z."
     ok "$tag"
@@ -350,6 +360,14 @@ install_kit() {
     fi
     if [[ $skip_ipc == false ]]; then setup_ipc; fi
     if [[ $skip_cpu == false ]]; then setup_cpus "$cpu_flag"; fi
+    if paired_install; then
+        step "Preparing Vault priority fee settlement"
+        verify_image 2>/dev/null || fail "Restore the image matching node/.image-id before setup."
+        ok "Protocol v11 required"
+        if ! python3 -B arber_settlement.py init "$(<node/.image-id)"; then
+            warning "Setup incomplete. Resolve the issue above and rerun ./arber init before starting."
+        fi
+    fi
     step "Checking cleanup wallet setting"
     if [[ -f node/client-config.example.json ]]; then
         warning "File-based release" "Review ata_cleaner_destination_wallet in node/client-config.json and run ./arber check."
@@ -367,6 +385,11 @@ install_kit() {
     printf '\nSetup finished. No services started.\n'
     printf 'Next, review node/.env, run ./arber check, then ./arber doctor.\n'
     printf 'Only run ./arber start when ready for live trading.\n'
+}
+
+paired_install() {
+    grep -q '^ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=' node/.env ||
+        { [[ -f node/.env.example ]] && grep -q '^ARBER_VAULT_MEV_PRIORITY_FEE_WALLET=' node/.env.example; }
 }
 
 verify_image() {
@@ -393,7 +416,7 @@ upgrade_image() {
         fail "Legacy JSON settings require manual migration. Follow the upgrade instructions in README.md."
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null ||
         fail "Install Python 3.8 or newer and retry."
-    [[ -r arber_upgrade.py && -r arber_setup.py && -r arber_cpu.py && -r arber_status.py ]] ||
+    [[ -r arber_upgrade.py && -r arber_setup.py && -r arber_cpu.py && -r arber_status.py && -r arber_settlement.py ]] ||
         fail "Restore the helper scripts in this checkout with git pull --ff-only on main."
     verify_image 2>/dev/null || fail "Restore the image matching node/.image-id and run ./arber check before upgrading."
     old_ref=$image
@@ -411,7 +434,7 @@ upgrade_image() {
         ok "Already on $tag. No changes or restart needed."
         return
     fi
-    if [[ $(printf '%s\n' "v$current" "$tag" | sort -V | head -n 1) != "v$current" ]]; then
+    if ! newer_release "$tag" "v$current"; then
         warning "Installed v$current is newer than $tag. Keeping the current image."
         return
     fi
@@ -453,6 +476,10 @@ preflight() {
     local requested
     requested=$(cpu_placement check)
     check_config
+    if paired_install; then
+        python3 -B arber_settlement.py preflight "$(<node/.image-id)" ||
+            fail "Settlement checks failed. Run ./arber doctor before starting."
+    fi
     probe_mounts "$requested"
 }
 
@@ -583,7 +610,16 @@ doctor_install() {
     elif [[ -f node/client-config.example.json ]]; then
         error "Configuration rejected" "Review node/client-config.json and run ./arber check for details."
     else
-        error "Configuration rejected" "Check ARBER_ATA_CLEANER_DESTINATION_WALLET and ARBER_MAX_POOLS in node/.env. Run ./arber check for details."
+        error "Configuration rejected" "Check ARBER_ATA_CLEANER_DESTINATION_WALLET and ARBER_MAX_POOLS in node/.env. Run ./arber init for the payment wallet and ./arber check for details."
+    fi
+    if paired_install; then
+        step "Checking Vault settlement and index"
+        if output=$(python3 -B arber_settlement.py preflight "$(<node/.image-id)" 2>/dev/null); then
+            ok "Ready"
+            printf '%s\n' "$output"
+        else
+            error "Not ready" "${output:-Update the operator checkout and rerun ./arber init.}"
+        fi
     fi
 }
 
@@ -628,6 +664,32 @@ doctor() {
     fi
 }
 
+status_release() {
+    local pinned current tag
+    local inspect=(docker image inspect)
+    step "Checking for updates"
+    # A stopped container can predate an upgrade. Inspect the installed image by ID.
+    if command -v timeout >/dev/null; then inspect=(timeout 3 "${inspect[@]}"); fi
+    if [[ ! -r node/.image-id ]] || ! pinned=$(<node/.image-id) ||
+       [[ ! $pinned =~ ^sha256:[0-9a-f]{64}$ ]] ||
+       ! current=$("${inspect[@]}" --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$pinned" 2>/dev/null) ||
+       [[ ! $current =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        warning "Cannot verify the installed version" "Run ./arber doctor to check the installed image."
+    elif ! latest_release --head --retry 0 --max-time 3 --max-redirs 2 2>/dev/null; then
+        warning "Installed v$current. Latest release unavailable" "Check GitHub access or retry ./arber status later."
+    elif [[ $tag == "v$current" ]]; then
+        ok "v$current is up to date"
+    elif newer_release "$tag" "v$current"; then
+        if [[ -e node/client-config.example.json || -e node/client-config.json ]]; then
+            warning "$tag available (installed v$current)" "Follow the manual migration for client-config.json in README.md."
+        else
+            warning "$tag available (installed v$current)" "Run ./arber upgrade to update. For v0.3.12, plan a validator maintenance window."
+        fi
+    else
+        ok "Installed v$current is newer than the latest release ($tag)"
+    fi
+}
+
 runtime_status() {
     local report level label message hint
     printf '\nVault MEV Arber status\n\n'
@@ -652,6 +714,7 @@ runtime_status() {
             esac
             details "$hint"
         done <<< "$report"
+        status_release
     fi
     check_totals
     if (( errors )); then

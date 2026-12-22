@@ -10,6 +10,7 @@ from pathlib import Path
 
 from arber_setup import status
 from arber_status import containers, docker
+import arber_settlement as settlement
 
 NODE = Path("node")
 ENV = NODE / ".env"
@@ -94,7 +95,14 @@ def upgrade(number, project, old, old_id, new):
     step("Checking Arber service")
     before = snapshot(project, old_id)
     running = bool(before and before["state"] == "running")
-    if running:
+    new_id = image_id(new)
+    old_schema, new_schema = settlement.schema(old_id), settlement.schema(new_id)
+    migrating = old_schema == 1 and new_schema == 2
+    if new_schema < old_schema:
+        raise UpgradeError("Cannot revert a paired installation to wallet settlement.")
+    if running and migrating:
+        status("WARNING", "Protocol change. The existing bot will stay running until you stop it.")
+    elif running:
         if "--wait-timeout" not in docker("compose", "up", "--help"):
             raise UpgradeError("Update Docker Compose for readiness checks or stop Arber before upgrading.")
         status("OK", "Running. Live trading will resume after restart.")
@@ -107,8 +115,17 @@ def upgrade(number, project, old, old_id, new):
     current = deployment(compose, old)
     if running and before["cpus"] != current["services"]["arber"].get("cpuset", ""):
         raise UpgradeError("Running CPU placement differs from node/.env. Review ./arber cpus and stop Arber first.")
-    new_id = image_id(new)
     status("OK", "Using the existing Compose file and CPU placement")
+
+    if new_schema == 2:
+        step("Checking Vault v11 prerequisites")
+        status("OK", "Using the candidate image for checks")
+        try:
+            if migrating:
+                candidate = settlement.prepare(new_id, candidate, migrating=True, running=running)
+            settlement.preflight(new_id, candidate)
+        except settlement.SetupError as exc:
+            raise UpgradeError(f"{exc} Installed image unchanged. Rerun ./arber upgrade after setup.")
 
     with tempfile.TemporaryDirectory(dir=NODE, prefix=".upgrade-") as tmp:
         staged = Path(tmp)
@@ -139,7 +156,16 @@ def upgrade(number, project, old, old_id, new):
             step("Switching installed image")
             for path in (ENV, PIN):
                 os.replace(staged / path.name, path)
-            if deployment(compose, new) != current:
+            proposed = deployment(compose, new)
+            if migrating:
+                if proposed["services"]["arber"].get("environment", {}).get(settlement.PAYMENT) != \
+                        settlement.setting(candidate, settlement.PAYMENT):
+                    raise UpgradeError("Compose must pass the payment public address from node/.env to Arber.")
+                # Only this managed public address may be added. In particular,
+                # interpolation must not change any key/data mounts or CPU masks.
+                for config in (proposed, current):
+                    config["services"]["arber"].get("environment", {}).pop(settlement.PAYMENT, None)
+            if proposed != current:
                 raise UpgradeError("Other Compose settings would change. Review node/compose.yaml and node/.env.")
             if image_id(new) != new_id or snapshot(project, old_id) != before:
                 raise UpgradeError("Image or service changed during upgrade. Check ./arber status and retry.")
